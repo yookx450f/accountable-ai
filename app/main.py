@@ -34,6 +34,48 @@ class RecordCreate(BaseModel):
     permission_basis: str = ""
 
 
+class CandidateCreate(BaseModel):
+    claim_text: str
+    stage: str
+    record_id: str
+    excerpt: str
+    speaker: str = ""
+    occurred_at: str = ""
+    source_type: str
+
+
+class CandidateUpdate(BaseModel):
+    claim_text: str | None = None
+    stage: str | None = None
+
+
+class ApproveBody(BaseModel):
+    # 承認前に文面・段階・確認状態を変えられる。承認者・承認日時は必ず記録する。
+    claim_text: str | None = None
+    stage: str | None = None
+    confirmation: str = "確定"
+    approver: str = db.DEFAULT_APPROVER
+
+
+class RejectBody(BaseModel):
+    pass
+
+
+class ExcludeBody(BaseModel):
+    pass
+
+
+class RestoreBody(BaseModel):
+    stage: str
+
+
+class BulkApproveBody(BaseModel):
+    # B段階のまとめて承認。チェックした候補だけ承認する。
+    candidate_ids: list[str]
+    confirmation: str = "確定"
+    approver: str = db.DEFAULT_APPROVER
+
+
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))
@@ -96,3 +138,143 @@ def api_get_record(vault_id: str, record_id: str):
     if r is None:
         raise HTTPException(status_code=404, detail="原記録が見つかりません")
     return r
+
+
+# ---------------------------------------------------------------------------
+# タスク②-a: 主張候補と主張台帳
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/vaults/{vault_id}/candidates")
+def api_list_candidates(vault_id: str):
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    return db.list_claim_candidates(vault_id, status="pending")
+
+
+@app.post("/api/vaults/{vault_id}/candidates", status_code=201)
+def api_create_candidate(vault_id: str, body: CandidateCreate):
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    try:
+        return db.create_claim_candidate(
+            vault_id,
+            body.claim_text,
+            body.stage,
+            body.record_id,
+            body.excerpt,
+            body.speaker,
+            body.occurred_at,
+            body.source_type,
+        )
+    except ValueError as e:
+        # 抜粋が本文に無ければ登録拒否。理由を返す（入力は画面側で保持する）
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/vaults/{vault_id}/candidates/{candidate_id}")
+def api_get_candidate(vault_id: str, candidate_id: str):
+    c = db.get_claim_candidate(vault_id, candidate_id)
+    if c is None:
+        raise HTTPException(status_code=404, detail="候補が見つかりません")
+    return c
+
+
+def _require_candidate(vault_id: str, candidate_id: str):
+    """候補が存在しなければ404（他保管庫の候補は存在しないことになり404になる）。"""
+    if db.get_claim_candidate(vault_id, candidate_id) is None:
+        raise HTTPException(status_code=404, detail="候補が見つかりません")
+
+
+@app.patch("/api/vaults/{vault_id}/candidates/{candidate_id}")
+def api_update_candidate(vault_id: str, candidate_id: str, body: CandidateUpdate):
+    _require_candidate(vault_id, candidate_id)
+    try:
+        return db.update_claim_candidate(
+            vault_id, candidate_id, claim_text=body.claim_text, stage=body.stage
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/vaults/{vault_id}/candidates/{candidate_id}/approve")
+def api_approve_candidate(vault_id: str, candidate_id: str, body: ApproveBody):
+    _require_candidate(vault_id, candidate_id)
+    try:
+        return db.approve_claim(
+            vault_id,
+            candidate_id,
+            claim_text=body.claim_text,
+            stage=body.stage,
+            confirmation=body.confirmation,
+            approver=body.approver,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/vaults/{vault_id}/candidates/{candidate_id}/reject")
+def api_reject_candidate(vault_id: str, candidate_id: str):
+    _require_candidate(vault_id, candidate_id)
+    try:
+        return db.reject_claim(vault_id, candidate_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/vaults/{vault_id}/candidates/{candidate_id}/exclude")
+def api_exclude_candidate(vault_id: str, candidate_id: str):
+    _require_candidate(vault_id, candidate_id)
+    try:
+        return db.exclude_claim(vault_id, candidate_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/vaults/{vault_id}/candidates/{candidate_id}/restore")
+def api_restore_candidate(vault_id: str, candidate_id: str, body: RestoreBody):
+    _require_candidate(vault_id, candidate_id)
+    try:
+        return db.restore_claim(vault_id, candidate_id, body.stage)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/vaults/{vault_id}/candidates/bulk-approve")
+def api_bulk_approve(vault_id: str, body: BulkApproveBody):
+    """B段階の候補をまとめて承認する。チェックした候補だけを承認する。"""
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    approved = []
+    errors = []
+    for cid in body.candidate_ids:
+        try:
+            approved.append(
+                db.approve_claim(
+                    vault_id,
+                    cid,
+                    confirmation=body.confirmation,
+                    approver=body.approver,
+                )
+            )
+        except ValueError as e:
+            # 外した候補・失敗した候補は承認待ちのまま残る（入力を消さない）
+            errors.append({"candidate_id": cid, "detail": str(e)})
+    return {"approved": approved, "errors": errors}
+
+
+@app.get("/api/vaults/{vault_id}/ledger")
+def api_list_ledger(vault_id: str):
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    return db.list_ledger(vault_id)
+
+
+@app.get("/api/vaults/{vault_id}/ledger/{ledger_id}")
+def api_get_ledger_entry(vault_id: str, ledger_id: str):
+    e = db.get_ledger_entry(vault_id, ledger_id)
+    if e is None:
+        raise HTTPException(status_code=404, detail="台帳の項目が見つかりません")
+    cand = db.get_claim_candidate(vault_id, e["candidate_id"])
+    e["original_candidate_text"] = cand["claim_text"] if cand else None
+    return e

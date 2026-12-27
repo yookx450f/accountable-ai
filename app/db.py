@@ -2,6 +2,11 @@
 
 保管庫ごとに1つのDBファイル（vaults/<保管庫ID>/vault.db）を使う。
 原記録テーブルへの UPDATE / DELETE はトリガーで禁止する（不変条件1）。
+
+タスク②-a: 主張候補（claims_candidates）と主張台帳（claims_ledger）を追加する。
+- 承認していない候補は台帳に入らない。
+- 出典の抜粋は原記録本文に実際に含まれる文字列でなければならない（プログラムで照合）。
+- 承認時の文面編集時は元の候補文面も残す。
 """
 
 import hashlib
@@ -13,6 +18,27 @@ from datetime import datetime, timezone
 from . import config
 
 VALID_KINDS = ("議事録", "資料", "会話メモ", "その他")
+
+# 承認段階: A=1件ずつ承認 / B=まとめて承認可 / C=台帳に入れない
+VALID_STAGES = ("A", "B", "C")
+
+# 出典種別
+VALID_SOURCE_TYPES = (
+    "本人発言",
+    "相手方発言",
+    "一次資料",
+    "二次資料",
+    "伝聞",
+    "AIの推測",
+)
+
+# 確認状態（台帳の各行）
+VALID_CONFIRMATIONS = ("確定", "未確認")
+
+# 承認者の当面の既定（項目としては持つ）
+DEFAULT_APPROVER = "Yoshio"
+
+# 保存する日時はUTCのISO-8601（一意に定まる形）。表示時だけ日本時間にする。
 
 
 def vault_dir(vault_id: str) -> str:
@@ -68,6 +94,40 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         BEGIN
             SELECT RAISE(ABORT, 'records table is immutable: DELETE is forbidden');
         END;
+
+        -- タスク②-a: 主張候補。status: pending（承認待ち）/ approved（承認済み）/ rejected（却下）/ excluded（除外・C）
+        CREATE TABLE IF NOT EXISTS claims_candidates (
+            id TEXT PRIMARY KEY,
+            vault_id TEXT NOT NULL,
+            claim_text TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            excerpt TEXT NOT NULL,
+            speaker TEXT NOT NULL DEFAULT '',
+            occurred_at TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL
+        );
+
+        -- タスク②-a: 主張台帳。承認済みの主張だけが入る（不変条件）。
+        CREATE TABLE IF NOT EXISTS claims_ledger (
+            id TEXT PRIMARY KEY,
+            vault_id TEXT NOT NULL,
+            candidate_id TEXT NOT NULL,
+            claim_text TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            excerpt TEXT NOT NULL,
+            speaker TEXT NOT NULL DEFAULT '',
+            occurred_at TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL,
+            confirmation TEXT NOT NULL DEFAULT '確定',
+            approved_by TEXT NOT NULL,
+            approved_at TEXT NOT NULL,
+            edited INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
         """
     )
     conn.commit()
@@ -256,3 +316,285 @@ def get_record(vault_id: str, record_id: str) -> dict | None:
     recomputed = hashlib.sha256(d["body"].encode("utf-8")).hexdigest()
     d["hash_matches"] = recomputed == d["body_hash"]
     return d
+
+
+# ---------------------------------------------------------------------------
+# タスク②-a: 主張候補と主張台帳
+# ---------------------------------------------------------------------------
+
+
+def now_iso() -> str:
+    """保存する日時はUTCのISO-8601とする（一意に定まる形）。"""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _attach_record_title(vault_id: str, d: dict) -> dict:
+    rec = get_record(vault_id, d["record_id"])
+    d["record_title"] = rec["title"] if rec else "（不明）"
+    return d
+
+
+def create_claim_candidate(
+    vault_id: str,
+    claim_text: str,
+    stage: str,
+    record_id: str,
+    excerpt: str,
+    speaker: str,
+    occurred_at: str,
+    source_type: str,
+) -> dict:
+    """主張候補を登録する。
+
+    不変条件: 出典の抜粋は、出典の原記録の本文に実際に含まれる文字列でなければならない。
+    本文に無い抜粋を持つ候補は登録できない（プログラムで照合する）。
+    """
+    if not claim_text.strip():
+        raise ValueError("主張文は必須です。")
+    if stage not in VALID_STAGES:
+        raise ValueError(f"段階は {VALID_STAGES} のいずれかである必要があります。")
+    if source_type not in VALID_SOURCE_TYPES:
+        raise ValueError(f"出典種別は {VALID_SOURCE_TYPES} のいずれかである必要があります。")
+
+    record = get_record(vault_id, record_id)
+    if record is None:
+        raise ValueError("出典の原記録がこの保管庫に見つかりません。")
+    if not excerpt:
+        raise ValueError("出典の抜粋は必須です。")
+    # 抜粋が本文に実際に含まれるかをプログラムで照合する（言語モデルに判断させない）
+    if excerpt not in record["body"]:
+        raise ValueError(
+            "出典の抜粋が原記録の本文に含まれていません。本文に実際に含まれる文字列を抜粋してください。"
+        )
+
+    candidate_id = str(uuid.uuid4())
+    conn = connect(vault_id)
+    conn.execute(
+        """
+        INSERT INTO claims_candidates
+            (id, vault_id, claim_text, stage, record_id, excerpt,
+             speaker, occurred_at, source_type, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        """,
+        (
+            candidate_id,
+            vault_id,
+            claim_text,
+            stage,
+            record_id,
+            excerpt,
+            speaker,
+            occurred_at,
+            source_type,
+            now_iso(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return _attach_record_title(vault_id, get_claim_candidate(vault_id, candidate_id))
+
+
+def get_claim_candidate(vault_id: str, candidate_id: str) -> dict | None:
+    conn = connect(vault_id)
+    row = conn.execute(
+        "SELECT * FROM claims_candidates WHERE id = ? AND vault_id = ?",
+        (candidate_id, vault_id),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def list_claim_candidates(vault_id: str, status: str = "pending") -> list[dict]:
+    """保管庫内の主張候補一覧（既定は承認待ち）。"""
+    conn = connect(vault_id)
+    rows = conn.execute(
+        "SELECT * FROM claims_candidates WHERE vault_id = ? AND status = ?"
+        " ORDER BY created_at",
+        (vault_id, status),
+    ).fetchall()
+    conn.close()
+    return [_attach_record_title(vault_id, dict(r)) for r in rows]
+
+
+def update_claim_candidate(
+    vault_id: str,
+    candidate_id: str,
+    claim_text: str | None = None,
+    stage: str | None = None,
+) -> dict:
+    """候補の文面・段階を承認前に更新する（承認待ち以外の候補は不可）。"""
+    cand = get_claim_candidate(vault_id, candidate_id)
+    if cand is None:
+        raise ValueError("候補が見つかりません。")
+    if cand["status"] != "pending":
+        raise ValueError("承認待ち以外の候補は変更できません。")
+    if stage is not None and stage not in VALID_STAGES:
+        raise ValueError(f"段階は {VALID_STAGES} のいずれかである必要があります。")
+    new_text = claim_text if claim_text is not None else cand["claim_text"]
+    new_stage = stage if stage is not None else cand["stage"]
+    if not new_text.strip():
+        raise ValueError("主張文は必須です。")
+
+    conn = connect(vault_id)
+    conn.execute(
+        "UPDATE claims_candidates SET claim_text = ?, stage = ? WHERE id = ?",
+        (new_text, new_stage, candidate_id),
+    )
+    conn.commit()
+    conn.close()
+    return _attach_record_title(vault_id, get_claim_candidate(vault_id, candidate_id))
+
+
+def approve_claim(
+    vault_id: str,
+    candidate_id: str,
+    claim_text: str | None = None,
+    stage: str | None = None,
+    confirmation: str = "確定",
+    approver: str = DEFAULT_APPROVER,
+) -> dict:
+    """候補を承認して台帳に入れる。
+
+    - 承認していない候補は台帳に入らない（この関数で承認したものだけが台帳に入る）。
+    - 文面を直した場合、承認後の文面が台帳に入り、edited=1 かつ candidate_id を
+      通じて元の候補文面もたどれる。
+    - 承認者と承認日時は必ず記録する。
+    """
+    cand = get_claim_candidate(vault_id, candidate_id)
+    if cand is None:
+        raise ValueError("候補が見つかりません。")
+    if cand["status"] != "pending":
+        raise ValueError("承認待ち以外の候補は承認できません。")
+    if confirmation not in VALID_CONFIRMATIONS:
+        raise ValueError(f"確認状態は {VALID_CONFIRMATIONS} のいずれかである必要があります。")
+
+    final_text = claim_text if claim_text is not None and claim_text.strip() else cand["claim_text"]
+    final_stage = stage if stage in VALID_STAGES else cand["stage"]
+    if final_stage == "C":
+        raise ValueError("C（雑談・感想・根拠のない推測）は台帳に入れられません。")
+
+    edited = 1 if (claim_text is not None and claim_text != cand["claim_text"]) else 0
+    approved_at = now_iso()
+    ledger_id = str(uuid.uuid4())
+
+    conn = connect(vault_id)
+    conn.execute(
+        """
+        INSERT INTO claims_ledger
+            (id, vault_id, candidate_id, claim_text, stage, record_id, excerpt,
+             speaker, occurred_at, source_type, confirmation,
+             approved_by, approved_at, edited, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            ledger_id,
+            vault_id,
+            candidate_id,
+            final_text,
+            final_stage,
+            cand["record_id"],
+            cand["excerpt"],
+            cand["speaker"],
+            cand["occurred_at"],
+            cand["source_type"],
+            confirmation,
+            approver,
+            approved_at,
+            edited,
+            approved_at,
+        ),
+    )
+    conn.execute(
+        "UPDATE claims_candidates SET status = 'approved' WHERE id = ?",
+        (candidate_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    entry = _attach_record_title(vault_id, get_ledger_entry(vault_id, ledger_id))
+    entry["original_candidate_text"] = cand["claim_text"]
+    return entry
+
+
+def reject_claim(vault_id: str, candidate_id: str) -> dict:
+    """候補を却下する。却下した候補は台帳に入らない。"""
+    cand = get_claim_candidate(vault_id, candidate_id)
+    if cand is None:
+        raise ValueError("候補が見つかりません。")
+    if cand["status"] != "pending":
+        raise ValueError("承認待ち以外の候補は却下できません。")
+    conn = connect(vault_id)
+    conn.execute(
+        "UPDATE claims_candidates SET status = 'rejected' WHERE id = ?",
+        (candidate_id,),
+    )
+    conn.commit()
+    conn.close()
+    return _attach_record_title(vault_id, get_claim_candidate(vault_id, candidate_id))
+
+
+def exclude_claim(vault_id: str, candidate_id: str) -> dict:
+    """C段階の候補を「台帳に入れない」として除外する。
+
+    除外した候補は台帳一覧に出ないが、候補の記録としては残る。
+    """
+    cand = get_claim_candidate(vault_id, candidate_id)
+    if cand is None:
+        raise ValueError("候補が見つかりません。")
+    if cand["status"] != "pending":
+        raise ValueError("承認待ち以外の候補は除外できません。")
+    conn = connect(vault_id)
+    conn.execute(
+        "UPDATE claims_candidates SET status = 'excluded' WHERE id = ?",
+        (candidate_id,),
+    )
+    conn.commit()
+    conn.close()
+    return _attach_record_title(vault_id, get_claim_candidate(vault_id, candidate_id))
+
+
+def restore_claim(vault_id: str, candidate_id: str, stage: str) -> dict:
+    """除外した候補を、段階をA/Bに変えて承認待ちに戻す。"""
+    if stage not in ("A", "B"):
+        raise ValueError("stageはAまたはBを指定してください（Cには戻せません）。")
+    cand = get_claim_candidate(vault_id, candidate_id)
+    if cand is None:
+        raise ValueError("候補が見つかりません。")
+    if cand["status"] != "excluded":
+        raise ValueError("除外済みの候補だけ、承認待ちに戻せます。")
+    conn = connect(vault_id)
+    conn.execute(
+        "UPDATE claims_candidates SET status = 'pending', stage = ? WHERE id = ?",
+        (stage, candidate_id),
+    )
+    conn.commit()
+    conn.close()
+    return _attach_record_title(vault_id, get_claim_candidate(vault_id, candidate_id))
+
+
+def list_ledger(vault_id: str) -> list[dict]:
+    """台帳一覧。承認済みの主張だけを返す（不変条件）。"""
+    conn = connect(vault_id)
+    rows = conn.execute(
+        "SELECT * FROM claims_ledger WHERE vault_id = ? ORDER BY approved_at",
+        (vault_id,),
+    ).fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        d = _attach_record_title(vault_id, dict(r))
+        # 元の候補文面（編集前の文面）も確認できるようにする
+        cand = get_claim_candidate(vault_id, d["candidate_id"])
+        d["original_candidate_text"] = cand["claim_text"] if cand else None
+        out.append(d)
+    return out
+
+
+def get_ledger_entry(vault_id: str, ledger_id: str) -> dict | None:
+    conn = connect(vault_id)
+    row = conn.execute(
+        "SELECT * FROM claims_ledger WHERE id = ? AND vault_id = ?",
+        (ledger_id, vault_id),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None

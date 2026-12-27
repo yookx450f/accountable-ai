@@ -47,6 +47,76 @@
 <div id="record-detail"></div>
 </section>
 
+<section>
+<h2>候補を登録（手入力）</h2>
+<form id="candidate-form">
+  <label>主張文<textarea id="c-text" rows="3" required></textarea></label>
+  <label>段階
+    <select id="c-stage">
+      <option value="A">A（金額・期限・規模・決定事項・約束・外で口にする数字・矛盾している主張）</option>
+      <option value="B">B（業務の流れ・用語の定義・背景事情）</option>
+      <option value="C">C（雑談・感想・根拠のない推測）</option>
+    </select>
+  </label>
+  <label>出典の原記録<select id="c-record" required></select></label>
+  <label>出典の抜粋（原記録本文からコピー）<textarea id="c-excerpt" rows="3" required></textarea></label>
+  <label>誰が言ったか（不明でも可）<input type="text" id="c-speaker"></label>
+  <label>いつ（不明でも可）<input type="text" id="c-occurred"></label>
+  <label>出典種別
+    <select id="c-source-type">
+      <option>本人発言</option>
+      <option>相手方発言</option>
+      <option>一次資料</option>
+      <option>二次資料</option>
+      <option>伝聞</option>
+      <option>AIの推測</option>
+    </select>
+  </label>
+  <button type="submit">候補を登録</button>
+</form>
+<p id="candidate-form-msg" class="error"></p>
+</section>
+
+<section>
+<h2>候補一覧（承認待ち）</h2>
+
+<h3>A段階：1件ずつ承認</h3>
+<table>
+  <thead>
+    <tr><th>主張文</th><th>出典（原記録／抜粋）</th><th>誰が・いつ</th><th>出典種別</th><th>操作</th></tr>
+  </thead>
+  <tbody id="candidates-a"></tbody>
+</table>
+
+<h3>B段階：まとめて承認（既定で全てチェック済み）</h3>
+<table>
+  <thead>
+    <tr><th></th><th>主張文</th><th>出典（原記録／抜粋）</th><th>誰が・いつ</th><th>出典種別</th><th>操作</th></tr>
+  </thead>
+  <tbody id="candidates-b"></tbody>
+</table>
+<p><button id="bulk-approve-btn" type="button">チェックしたものをまとめて承認</button></p>
+
+<h3>C段階：台帳には入れない</h3>
+<table>
+  <thead>
+    <tr><th>主張文</th><th>出典（原記録／抜粋）</th><th>誰が・いつ</th><th>出典種別</th><th>操作</th></tr>
+  </thead>
+  <tbody id="candidates-c"></tbody>
+</table>
+<p id="candidates-msg" class="error"></p>
+</section>
+
+<section>
+<h2>台帳一覧（承認済みだけ）</h2>
+<table>
+  <thead>
+    <tr><th>主張文</th><th>段階</th><th>誰が・いつ</th><th>出典（原記録タイトル／抜粋）</th><th>出典種別</th><th>確認状態</th><th>承認者</th><th>承認日時</th></tr>
+  </thead>
+  <tbody id="ledger-list"></tbody>
+</table>
+</section>
+
 <script src="/static/vault.js"></script>
 </body>
 </html>

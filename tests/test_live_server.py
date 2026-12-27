@@ -91,3 +91,31 @@ def test_g_pages_return_200(live_server):
         # 原記録詳細（API）
         res = c.get(f"/api/vaults/{vault_id}/records/{record_id}")
         assert res.status_code == 200
+
+        # タスク②-a: 候補の登録 → 承認 → 台帳一覧（画面/API）がHTTP 200
+        cand = c.post(
+            f"/api/vaults/{vault_id}/candidates",
+            json={
+                "claim_text": "受け入れ条件hの確認用主張",
+                "stage": "A",
+                "record_id": record_id,
+                "excerpt": "受け入れ条件gの確認用本文です",
+                "speaker": "Yoshio",
+                "occurred_at": "2026-12-28",
+                "source_type": "本人発言",
+            },
+        )
+        assert cand.status_code == 201
+        candidate_id = cand.json()["id"]
+
+        res = c.post(
+            f"/api/vaults/{vault_id}/candidates/{candidate_id}/approve", json={}
+        )
+        assert res.status_code == 200
+
+        res = c.get(f"/api/vaults/{vault_id}/candidates")
+        assert res.status_code == 200
+
+        res = c.get(f"/api/vaults/{vault_id}/ledger")
+        assert res.status_code == 200
+        assert len(res.json()) == 1
