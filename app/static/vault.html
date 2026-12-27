@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>保管庫ページ — 責任を持つAI MVP</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<h1 id="vault-title">保管庫</h1>
+<p><a href="/">← 保管庫一覧へ</a></p>
+
+<section>
+<h2>原記録を投入</h2>
+<form id="record-form">
+  <label>タイトル <input type="text" id="r-title" required></label>
+  <label>種類
+    <select id="r-kind">
+      <option>議事録</option>
+      <option>資料</option>
+      <option>会話メモ</option>
+      <option>その他</option>
+    </select>
+  </label>
+  <label>本文（貼り付け）<textarea id="r-body" rows="8" required></textarea></label>
+  <label>出典メモ<input type="text" id="r-source"></label>
+  <label class="checkbox">
+    <input type="checkbox" id="r-permission"> 投入許可を確認した
+  </label>
+  <label>許可の根拠メモ<input type="text" id="r-basis"></label>
+  <button type="submit">保存</button>
+</form>
+<p id="record-form-msg" class="error"></p>
+</section>
+
+<section>
+<h2>原記録一覧</h2>
+<table>
+  <thead>
+    <tr><th>タイトル</th><th>種類</th><th>投入日時</th><th>ハッシュ（先頭8文字）</th></tr>
+  </thead>
+  <tbody id="record-list"></tbody>
+</table>
+</section>
+
+<section id="record-detail-section" hidden>
+<h2>原記録の詳細</h2>
+<div id="record-detail"></div>
+</section>
+
+<script src="/static/vault.js"></script>
+</body>
+</html>

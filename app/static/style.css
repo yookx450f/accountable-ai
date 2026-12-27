@@ -1,0 +1,25 @@
+body {
+  font-family: sans-serif;
+  max-width: 860px;
+  margin: 2rem auto;
+  padding: 0 1rem;
+  color: #222;
+}
+h1 { border-bottom: 2px solid #333; padding-bottom: 0.3rem; }
+section { margin-bottom: 2rem; }
+label { display: block; margin: 0.6rem 0; }
+label.checkbox { display: flex; align-items: center; gap: 0.4rem; }
+input[type="text"], textarea, select { width: 100%; box-sizing: border-box; }
+button { margin-top: 0.5rem; padding: 0.4rem 1.2rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #999; padding: 0.4rem 0.6rem; text-align: left; }
+.error { color: #b00020; }
+.note { color: #666; }
+pre.body {
+  white-space: pre-wrap;
+  background: #f5f5f5;
+  padding: 0.8rem;
+  border: 1px solid #ddd;
+}
+.hash { font-family: monospace; word-break: break-all; }
+ul#vault-list li { margin: 0.4rem 0; }

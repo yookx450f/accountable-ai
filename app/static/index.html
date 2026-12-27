@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>責任を持つAI MVP — 保管庫</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<h1>保管庫</h1>
+<p class="note">責任を持つAI MVP — 保管庫と原記録保存</p>
+
+<section>
+<h2>保管庫を作成</h2>
+<form id="vault-form">
+  <label>保管庫名 <input type="text" id="v-name" required></label>
+  <label>保持方針（自由記述）<textarea id="v-retention" required></textarea></label>
+  <label>投入許可の確認メモ<textarea id="v-permission" required></textarea></label>
+  <button type="submit">作成</button>
+</form>
+<p id="vault-form-msg"></p>
+</section>
+
+<section>
+<h2>保管庫一覧</h2>
+<ul id="vault-list"></ul>
+</section>
+
+<script src="/static/index.js"></script>
+</body>
+</html>

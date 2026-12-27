@@ -1,0 +1,93 @@
+"""受け入れ条件 g: 実際にサーバーを起動してHTTP 200を確認する。
+
+uvicorn を subprocess で起動し、httpx でリクエストする。
+"""
+
+import socket
+import subprocess
+import sys
+import time
+
+import pytest
+
+FREE_PORT = 8790
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        return s.connect_ex(("127.0.0.1", port)) != 0
+
+
+@pytest.fixture(scope="module")
+def live_server():
+    if not _port_free(FREE_PORT):
+        pytest.skip(f"port {FREE_PORT} already in use")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(FREE_PORT),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    # 起動待ち
+    for _ in range(50):
+        if not _port_free(FREE_PORT):
+            break
+        time.sleep(0.2)
+    yield f"http://127.0.0.1:{FREE_PORT}"
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def test_g_pages_return_200(live_server):
+    import httpx
+
+    with httpx.Client(base_url=live_server, timeout=10) as c:
+        # 作成した保管庫・原記録を使うため、まずAPIで作成
+        v = c.post(
+            "/api/vaults",
+            json={
+                "name": "起動確認保管庫",
+                "retention_policy": "確認後削除（手動）",
+                "permission_note": "テスト実行環境での確認",
+            },
+        )
+        assert v.status_code == 201
+        vault_id = v.json()["id"]
+
+        r = c.post(
+            f"/api/vaults/{vault_id}/records",
+            json={
+                "title": "起動確認メモ",
+                "kind": "資料",
+                "body": "これは受け入れ条件gの確認用本文です。",
+                "source_note": "pytest",
+                "permission_confirmed": True,
+                "permission_basis": "自動テスト",
+            },
+        )
+        assert r.status_code == 201
+        record_id = r.json()["id"]
+
+        # トップページ
+        res = c.get("/")
+        assert res.status_code == 200
+
+        # 保管庫ページ
+        res = c.get(f"/vaults/{vault_id}/page")
+        assert res.status_code == 200
+
+        # 原記録詳細（API）
+        res = c.get(f"/api/vaults/{vault_id}/records/{record_id}")
+        assert res.status_code == 200
