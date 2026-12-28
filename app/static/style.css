@@ -23,3 +23,43 @@ pre.body {
 }
 .hash { font-family: monospace; word-break: break-all; }
 ul#vault-list li { margin: 0.4rem 0; }
+
+/* タスク③: チャット画面 */
+.chat-layout { display: flex; gap: 1rem; align-items: flex-start; }
+.thread-panel { width: 220px; flex-shrink: 0; }
+.thread-panel ul { list-style: none; padding: 0; }
+.thread-panel li { margin: 0.3rem 0; }
+.thread-panel a.active { font-weight: bold; }
+.chat-panel { flex: 1; min-width: 0; }
+.messages {
+  border: 1px solid #ddd;
+  background: #fafafa;
+  padding: 0.6rem;
+  max-height: 60vh;
+  overflow-y: auto;
+  margin-bottom: 0.5rem;
+}
+.message { margin-bottom: 0.8rem; }
+.message-sender { font-weight: bold; font-size: 0.9rem; color: #555; }
+pre.message-body {
+  white-space: pre-wrap;
+  background: #fff;
+  border: 1px solid #ddd;
+  padding: 0.5rem 0.7rem;
+  margin: 0.2rem 0;
+  font-family: inherit;
+}
+.message-ai pre.message-body { background: #eef4ff; }
+.message-time { font-size: 0.75rem; color: #888; }
+.evidence {
+  border-left: 3px solid #888;
+  background: #f0f0f0;
+  padding: 0.4rem 0.7rem;
+  margin-top: 0.3rem;
+  font-size: 0.9rem;
+}
+.evidence-item { margin: 0.4rem 0; }
+.evidence-meta { color: #666; font-size: 0.85rem; }
+.evidence-excerpt { color: #444; }
+#chat-form { margin-top: 0.5rem; }
+#chat-input { margin-bottom: 0.4rem; }

@@ -119,3 +119,15 @@ def test_g_pages_return_200(live_server):
         res = c.get(f"/api/vaults/{vault_id}/ledger")
         assert res.status_code == 200
         assert len(res.json()) == 1
+
+        # タスク③: チャット画面がHTTP 200で返る
+        res = c.get(f"/vaults/{vault_id}/chat")
+        assert res.status_code == 200
+
+        # スレッド作成 → メッセージ一覧（空）がHTTP 200
+        res = c.post(f"/api/vaults/{vault_id}/threads", json={})
+        assert res.status_code == 201
+        thread_id = res.json()["id"]
+        res = c.get(f"/api/vaults/{vault_id}/threads/{thread_id}/messages")
+        assert res.status_code == 200
+        assert res.json() == []

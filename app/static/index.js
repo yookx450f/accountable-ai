@@ -5,10 +5,17 @@ async function loadVaults() {
   ul.innerHTML = "";
   for (const v of vaults) {
     const li = document.createElement("li");
+    // 日常導線: チャット画面。台帳・原記録は裏画面へのリンクとして残す。
     const a = document.createElement("a");
-    a.href = `/vaults/${v.id}/page`;
-    a.textContent = `${v.name}（${v.id}）`;
+    a.href = `/vaults/${v.id}/chat`;
+    a.textContent = `${v.name} — チャット`;
+    const back = document.createElement("a");
+    back.href = `/vaults/${v.id}/page`;
+    back.textContent = "（台帳・原記録（裏画面））";
+    back.className = "note";
     li.appendChild(a);
+    li.appendChild(document.createTextNode(" "));
+    li.appendChild(back);
     ul.appendChild(li);
   }
 }

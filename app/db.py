@@ -128,6 +128,39 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             edited INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
+            -- タスク③: スレッド（保管庫に属する）。メッセージは追記のみ。
+            CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '新しいスレッド',
+                created_at TEXT NOT NULL
+            );
+
+            -- タスク③: メッセージ。発言者（Yoshio／AI）、本文、送信日時。
+            -- 根拠は回答した時点の写しとしてJSONで保存する（後から台帳が変わっても
+            -- 過去の回答の根拠表示は書き換わらない）。
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                vault_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                body TEXT NOT NULL,
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+
+            -- 不変条件5: メッセージは追記のみ。UPDATE・DELETEをトリガーで禁止する。
+            CREATE TRIGGER IF NOT EXISTS messages_no_update
+            BEFORE UPDATE ON messages
+            BEGIN
+                SELECT RAISE(ABORT, 'messages table is append-only: UPDATE is forbidden');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_no_delete
+            BEFORE DELETE ON messages
+            BEGIN
+                SELECT RAISE(ABORT, 'messages table is append-only: DELETE is forbidden');
+            END;
         """
     )
     conn.commit()
@@ -598,3 +631,120 @@ def get_ledger_entry(vault_id: str, ledger_id: str) -> dict | None:
     ).fetchone()
     conn.close()
     return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# タスク③: スレッドとメッセージ（追記のみ。編集・削除の手段は作らない）
+# ---------------------------------------------------------------------------
+
+
+def create_thread(vault_id: str, title: str = "新しいスレッド") -> dict:
+    """スレッドを作成する（保管庫に属する）。"""
+    if get_vault(vault_id) is None:
+        raise ValueError("保管庫が見つかりません。")
+    thread_id = str(uuid.uuid4())
+    conn = connect(vault_id)
+    conn.execute(
+        "INSERT INTO threads (id, vault_id, title, created_at) VALUES (?, ?, ?, ?)",
+        (thread_id, vault_id, title.strip() or "新しいスレッド", now_iso()),
+    )
+    conn.commit()
+    conn.close()
+    return get_thread(vault_id, thread_id)
+
+
+def get_thread(vault_id: str, thread_id: str) -> dict | None:
+    conn = connect(vault_id)
+    row = conn.execute(
+        "SELECT * FROM threads WHERE id = ? AND vault_id = ?",
+        (thread_id, vault_id),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def list_threads(vault_id: str) -> list[dict]:
+    """保管庫内のスレッド一覧（新しい順）。"""
+    conn = connect(vault_id)
+    rows = conn.execute(
+        "SELECT * FROM threads WHERE vault_id = ? ORDER BY created_at DESC",
+        (vault_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def append_message(
+    vault_id: str,
+    thread_id: str,
+    sender: str,
+    body: str,
+    evidence: list[dict] | None = None,
+) -> dict:
+    """メッセージを追記する。編集・削除の手段は意図的に持たない（不変条件5）。
+
+    AIの回答メッセージには、根拠（主張ID・主張文・抜粋・確認状態・
+    原記録タイトル）の写しを一緒に保存する。後で台帳が変わっても、
+    この写しから根拠表示が再現される。
+    """
+    import json
+
+    if sender not in ("Yoshio", "AI"):
+        raise ValueError("発言者は Yoshio または AI である必要があります。")
+    if get_thread(vault_id, thread_id) is None:
+        raise ValueError("スレッドが見つかりません。")
+
+    message_id = str(uuid.uuid4())
+    conn = connect(vault_id)
+    conn.execute(
+        """
+        INSERT INTO messages (id, thread_id, vault_id, sender, body, evidence_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            message_id,
+            thread_id,
+            vault_id,
+            sender,
+            body,
+            json.dumps(evidence or [], ensure_ascii=False),
+            now_iso(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return get_message(vault_id, message_id)
+
+
+def get_message(vault_id: str, message_id: str) -> dict | None:
+    conn = connect(vault_id)
+    row = conn.execute(
+        "SELECT * FROM messages WHERE id = ? AND vault_id = ?",
+        (message_id, vault_id),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    d = dict(row)
+    import json
+
+    d["evidence"] = json.loads(d.pop("evidence_json"))
+    return d
+
+
+def list_messages(vault_id: str, thread_id: str) -> list[dict]:
+    """スレッド内のメッセージ（古い順）。保存された根拠の写しを含む。"""
+    conn = connect(vault_id)
+    rows = conn.execute(
+        "SELECT * FROM messages WHERE vault_id = ? AND thread_id = ? ORDER BY created_at, id",
+        (vault_id, thread_id),
+    ).fetchall()
+    conn.close()
+    out = []
+    import json
+
+    for r in rows:
+        d = dict(r)
+        d["evidence"] = json.loads(d.pop("evidence_json"))
+        out.append(d)
+    return out

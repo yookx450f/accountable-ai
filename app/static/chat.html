@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>チャット — 責任を持つAI MVP</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<h1 id="vault-title">チャット</h1>
+<p>
+  <a href="/">← 保管庫一覧へ</a> ／
+  <a id="backlink" href="#">台帳・原記録（裏画面）</a>
+</p>
+
+<div class="chat-layout">
+  <aside class="thread-panel">
+    <button id="new-thread-btn" type="button">新規スレッド作成</button>
+    <ul id="thread-list"></ul>
+  </aside>
+
+  <main class="chat-panel">
+    <div id="messages" class="messages"></div>
+    <p id="chat-status" class="note"></p>
+    <p id="chat-error" class="error"></p>
+    <form id="chat-form">
+      <textarea id="chat-input" rows="3" placeholder="質問を入力してください"></textarea>
+      <button id="chat-send-btn" type="submit">送信</button>
+    </form>
+  </main>
+</div>
+
+<script src="/static/chat.js"></script>
+</body>
+</html>

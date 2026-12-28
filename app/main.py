@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, db
+from . import chat, config, db
 
 app = FastAPI(title="責任を持つAI MVP — 保管庫と原記録保存")
 
@@ -278,3 +278,73 @@ def api_get_ledger_entry(vault_id: str, ledger_id: str):
     cand = db.get_claim_candidate(vault_id, e["candidate_id"])
     e["original_candidate_text"] = cand["claim_text"] if cand else None
     return e
+
+
+# ---------------------------------------------------------------------------
+# タスク③: チャット（スレッド・メッセージ・根拠表示付き回答）
+# メッセージは追記のみ。編集・削除のAPIは意図的に持たない（不変条件5）。
+# ---------------------------------------------------------------------------
+
+
+class ThreadCreate(BaseModel):
+    title: str = "新しいスレッド"
+
+
+class ChatSend(BaseModel):
+    question: str
+
+
+@app.get("/vaults/{vault_id}/chat", include_in_schema=False)
+def chat_page(vault_id: str):
+    return FileResponse(os.path.join(STATIC_DIR, "chat.html"))
+
+
+@app.get("/api/vaults/{vault_id}/threads")
+def api_list_threads(vault_id: str):
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    return db.list_threads(vault_id)
+
+
+@app.post("/api/vaults/{vault_id}/threads", status_code=201)
+def api_create_thread(vault_id: str, body: ThreadCreate):
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    return db.create_thread(vault_id, body.title)
+
+
+@app.get("/api/vaults/{vault_id}/threads/{thread_id}/messages")
+def api_list_messages(vault_id: str, thread_id: str):
+    if db.get_thread(vault_id, thread_id) is None:
+        raise HTTPException(status_code=404, detail="スレッドが見つかりません")
+    return db.list_messages(vault_id, thread_id)
+
+
+@app.post("/api/vaults/{vault_id}/threads/{thread_id}/messages", status_code=201)
+def api_send_message(vault_id: str, thread_id: str, body: ChatSend):
+    """質問を送り、AIの回答（根拠の写し付き）までを保存して返す。
+
+    失敗時（AI接続エラー）はYoshioのメッセージも保存せず、
+    400と理由を返す。画面側で質問の入力を消さない。
+    """
+    if db.get_thread(vault_id, thread_id) is None:
+        raise HTTPException(status_code=404, detail="スレッドが見つかりません")
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="質問は必須です。")
+
+    try:
+        result = chat.answer_question(vault_id, question)
+    except chat.LLMError as e:
+        # AI接続の失敗。質問を保存せず、理由を返す（入力は画面で保持する）
+        raise HTTPException(status_code=502, detail=str(e))
+
+    user_msg = db.append_message(vault_id, thread_id, "Yoshio", question)
+    ai_msg = db.append_message(
+        vault_id, thread_id, "AI", result["answer_text"], evidence=result["evidence"]
+    )
+    return {
+        "user_message": user_msg,
+        "ai_message": ai_msg,
+        "status": result["status"],
+    }
