@@ -449,6 +449,18 @@ def list_claim_candidates(vault_id: str, status: str = "pending") -> list[dict]:
     return [_attach_record_title(vault_id, dict(r)) for r in rows]
 
 
+def list_all_claim_candidates_for_record(vault_id: str, record_id: str) -> list[dict]:
+    """特定原記録に属する全状態の候補（重複排除用。タスク②-b）。"""
+    conn = connect(vault_id)
+    rows = conn.execute(
+        "SELECT * FROM claims_candidates WHERE vault_id = ? AND record_id = ?"
+        " ORDER BY created_at",
+        (vault_id, record_id),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def update_claim_candidate(
     vault_id: str,
     candidate_id: str,
@@ -689,8 +701,8 @@ def append_message(
     """
     import json
 
-    if sender not in ("Yoshio", "AI"):
-        raise ValueError("発言者は Yoshio または AI である必要があります。")
+    if sender not in ("Yoshio", "AI", "システム"):
+        raise ValueError("発言者は Yoshio、AI、システム のいずれかである必要があります。")
     if get_thread(vault_id, thread_id) is None:
         raise ValueError("スレッドが見つかりません。")
 

@@ -19,6 +19,37 @@
   </aside>
 
   <main class="chat-panel">
+    <details id="ingest-panel">
+      <summary>資料を貼る</summary>
+      <form id="ingest-form">
+        <label>タイトル
+          <input type="text" id="i-title" required>
+        </label>
+        <label>種別
+          <select id="i-kind">
+            <option value="議事録">議事録</option>
+            <option value="資料">資料</option>
+            <option value="会話メモ">会話メモ</option>
+            <option value="その他">その他</option>
+          </select>
+        </label>
+        <label>本文（テキストを貼り付け）
+          <textarea id="i-body" rows="8" required placeholder="資料の本文を貼り付けてください"></textarea>
+        </label>
+        <label class="checkbox">
+          <input type="checkbox" id="i-permission"> 投入許可を確認した
+        </label>
+        <p class="note">
+          契約上、この案件の資料をこのアプリに入れてよいことを確認した、という意味です。
+          根拠メモには確認した根拠を書いてください（架空データなら『架空データ』でよい）。
+        </p>
+        <label>根拠メモ
+          <input type="text" id="i-basis" placeholder="例: 契約書上同意済み／架空データ">
+        </label>
+        <button id="ingest-btn" type="submit">投入して抽出</button>
+        <p id="ingest-msg" class="error"></p>
+      </form>
+    </details>
     <div id="messages" class="messages"></div>
     <p id="chat-status" class="note"></p>
     <p id="chat-error" class="error"></p>

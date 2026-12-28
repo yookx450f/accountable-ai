@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import chat, config, db
+from . import chat, config, db, extract
 
 app = FastAPI(title="責任を持つAI MVP — 保管庫と原記録保存")
 
@@ -278,6 +278,119 @@ def api_get_ledger_entry(vault_id: str, ledger_id: str):
     cand = db.get_claim_candidate(vault_id, e["candidate_id"])
     e["original_candidate_text"] = cand["claim_text"] if cand else None
     return e
+
+
+# ---------------------------------------------------------------------------
+# タスク②-b: 資料投入 → AI抽出 → 確認カード（チャットスレッド内）
+# 投入はタスク①の保存ゲート（投入許可チェック）を通らないと保存されない。
+# 抽出失敗時は原記録が残るので、再抽出できる。
+# ---------------------------------------------------------------------------
+
+
+class IngestBody(RecordCreate):
+    # 資料投入 + 自動抽出。RecordCreate（タスク①）と同じ項目を持つ。
+    thread_id: str = ""  # スレッドID（指定するとシステムメッセージと確認カードを保存）
+
+
+@app.post("/api/vaults/{vault_id}/ingest", status_code=201)
+def api_ingest(vault_id: str, body: IngestBody):
+    """資料を原記録として保存し、続けてAI抽出まで行う。
+
+    - 投入許可が確認できていない場合は保存せず400（タスク①のゲートを弱めない）。
+      拒否された場合、入力は画面側に残る（サーバーは何も保存しない）。
+    - 保存成功後、AI抽出を走らせる。抽出が失敗しても原記録は残り、
+      応答に extraction_error を入れて201を返す（画面は再抽出ボタンを出す）。
+    - thread_id が指定された場合、スレッドにシステムメッセージを保存し、
+      確認カードの状態を候補のstatusから再現できるようにする。
+    """
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    try:
+        record = db.create_record(
+            vault_id,
+            body.title,
+            body.kind,
+            body.body,
+            body.source_note,
+            body.permission_confirmed,
+            body.permission_basis,
+        )
+    except PermissionError as e:
+        # 不変条件: 投入許可 unchecked は拒否し、理由を1つだけ返す
+        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # 保存成功。続けてAI抽出（extractは本文が必要なので、bodyを含むrecordを使う）
+    record_for_extract = {**record, "body": body.body}
+    try:
+        result = extract.extract_from_record(vault_id, record_for_extract)
+    except extract.ExtractError as e:
+        # 抽出失敗: 原記録は残る。理由を返し、再抽出できるようにする
+        result = None
+        extraction_error = str(e)
+    else:
+        extraction_error = None
+
+    # スレッドIDが指定されている場合、システムメッセージを保存
+    system_message = None
+    if body.thread_id and db.get_thread(vault_id, body.thread_id) is not None:
+        if result:
+            summary = (
+                f"資料『{record['title']}』を保存しました。"
+                f"候補A{result['counts']['A']}件／B{result['counts']['B']}件／C{result['counts']['C']}件"
+                f"（捨てた候補{result['discarded']}件）"
+            )
+            if result.get("duplicates", 0) > 0:
+                summary += f"（重複として作らなかった候補{result['duplicates']}件）"
+        else:
+            # 抽出失敗: 原記録は残っているので、あとから再抽出できる
+            summary = f"資料『{record['title']}』を保存しました。抽出に失敗しました: {extraction_error}"
+
+        # evidence に record_id を保存して、開き直した時に確認カード（または
+        # 再抽出ボタン）を再現できるようにする。抽出失敗時も record_id を保存する。
+        evidence_payload = [{"record_id": record["id"], "extraction_error": extraction_error}]
+        system_message = db.append_message(
+            vault_id, body.thread_id, "システム", summary, evidence=evidence_payload
+        )
+
+    return {
+        "record": record,
+        "extraction": result,
+        "extraction_error": extraction_error,
+        "system_message": system_message,
+    }
+
+
+@app.post("/api/vaults/{vault_id}/records/{record_id}/reextract", status_code=200)
+def api_reextract(vault_id: str, record_id: str):
+    """原記録を変えずに、抽出だけやり直す。
+
+    原記録は書き換え・削除できない（タスク①のまま）。失敗しても原記録は残り、
+    何度でも再抽出できる。同じ原記録・同じ抜粋・同じ主張文の承認待ち候補が
+    既にあれば重複として作らない（承認待ちが増えない）。
+    """
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    record = db.get_record(vault_id, record_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="原記録が見つかりません")
+    try:
+        result = extract.extract_from_record(vault_id, record)
+    except extract.ExtractError as e:
+        return {"extraction": None, "extraction_error": str(e)}
+    return {"extraction": result, "extraction_error": None}
+
+
+@app.get("/api/vaults/{vault_id}/records/{record_id}/candidates")
+def api_list_record_candidates(vault_id: str, record_id: str):
+    """特定原記録に属する全状態の候補を返す（確認カードの状態再現用）。"""
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    record = db.get_record(vault_id, record_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="原記録が見つかりません")
+    return db.list_all_claim_candidates_for_record(vault_id, record_id)
 
 
 # ---------------------------------------------------------------------------

@@ -63,3 +63,60 @@ pre.message-body {
 .evidence-excerpt { color: #444; }
 #chat-form { margin-top: 0.5rem; }
 #chat-input { margin-bottom: 0.4rem; }
+
+/* タスク②-b: 資料投入と主張候補の確認カード */
+#ingest-panel { margin-bottom: 0.8rem; }
+#ingest-panel summary { cursor: pointer; font-weight: bold; }
+
+.message-system {
+  background: #fffbe8;
+  border: 1px solid #e6d9a8;
+  padding: 0.4rem 0.7rem;
+  margin-bottom: 0.8rem;
+  font-size: 0.9rem;
+}
+.message-system .message-sender { color: #8a6d00; }
+
+.claim-card {
+  border: 1px solid #ccc;
+  background: #fff;
+  padding: 0.6rem 0.8rem;
+  margin-bottom: 0.7rem;
+}
+.claim-card-header {
+  font-weight: bold;
+  font-size: 0.9rem;
+  color: #555;
+  margin-bottom: 0.3rem;
+}
+.claim-card-claim { margin: 0.2rem 0; }
+.claim-card-meta { color: #666; font-size: 0.85rem; margin: 0.2rem 0; }
+.claim-card-edit { margin: 0.3rem 0; }
+.claim-card-edit input, .claim-card-edit select { margin-top: 0.2rem; }
+.claim-card-stage { width: auto; }
+.claim-card-actions { margin-top: 0.4rem; display: flex; gap: 0.4rem; }
+.claim-card-actions button { margin-top: 0; }
+.claim-card-result { margin-top: 0.4rem; font-weight: bold; }
+.decision-approved { color: #1a7f37; }
+.decision-rejected { color: #b00020; }
+.claim-card button:disabled { opacity: 0.5; cursor: default; }
+
+.claim-card-batch { border-left: 3px solid #4a7edb; }
+.claim-batch-list { list-style: none; padding: 0; margin: 0.3rem 0; }
+.claim-batch-list li {
+  border-bottom: 1px dashed #ddd;
+  padding: 0.3rem 0;
+  font-size: 0.9rem;
+}
+.batch-approved { color: #1a7f37; }
+
+.claim-card-c-count { background: #f6f6f6; border-style: dashed; }
+
+.extraction-error {
+  border: 1px solid #b00020;
+  background: #fff5f5;
+  color: #b00020;
+  padding: 0.5rem 0.8rem;
+  margin-bottom: 0.7rem;
+}
+.extraction-error button { margin-top: 0.4rem; }

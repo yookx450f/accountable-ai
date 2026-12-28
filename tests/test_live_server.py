@@ -1,8 +1,11 @@
 """受け入れ条件 g: 実際にサーバーを起動してHTTP 200を確認する。
 
 uvicorn を subprocess で起動し、httpx でリクエストする。
+本物の vaults/ に保管庫を作らないため、サーバーには
+ACCOUNTABLE_VAULTS_DIR=一時フォルダ を渡して起動する。
 """
 
+import os
 import socket
 import subprocess
 import sys
@@ -19,9 +22,13 @@ def _port_free(port: int) -> bool:
 
 
 @pytest.fixture(scope="module")
-def live_server():
+def live_server(tmp_path_factory):
     if not _port_free(FREE_PORT):
         pytest.skip(f"port {FREE_PORT} already in use")
+    # 本物の vaults/ を汚さないよう、一時フォルダを保管庫の置場として渡す
+    vaults_dir = tmp_path_factory.mktemp("live_vaults") / "vaults"
+    env = dict(os.environ)
+    env["ACCOUNTABLE_VAULTS_DIR"] = str(vaults_dir)
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -36,6 +43,7 @@ def live_server():
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=env,
     )
     # 起動待ち
     for _ in range(50):

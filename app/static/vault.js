@@ -125,11 +125,8 @@ document.getElementById("record-form").addEventListener("submit", async (e) => {
   }
 
   if (!res.ok) {
-    // 保存拒否: 入力はそのまま残し、理由を表示する
-    const reason =
-      (data && data.detail) ||
-      `サーバーが保存を拒否しました（HTTP ${res.status}）`;
-    msg.textContent = "保存を拒否しました: " + reason;
+    // 保存拒否: 入力はそのまま残し、理由は1回だけ表示する（重複しない）
+    msg.textContent = (data && data.detail) || `保存を拒否しました（HTTP ${res.status}）`;
     return;
   }
 

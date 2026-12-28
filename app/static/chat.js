@@ -1,13 +1,21 @@
-// タスク③: チャット画面。
+// タスク③+②-b: チャット画面。
 // 左にスレッド一覧（新規スレッド作成ボタン付き）、中央にメッセージの流れ、
 // 下に入力欄と送信ボタン。メッセージは追記のみ（編集・削除の手段は作らない）。
 // AIの回答の下には「根拠」を表示する（保存された写しから再現する）。
+// タスク②-b: 「資料を貼る」投入フォーム（折りたたみ可）。投入すると原記録として
+// 保存され、続けてAI抽出が走る。結果はシステムメッセージ＋確認カードとして
+// スレッド内に表示する。カードの状態は候補の状態（status）から導く
+// （メッセージ本文に状態を焼き込まない。開き直しても再現される）。
 
 const pathParts = window.location.pathname.split("/");
 const vaultId = decodeURIComponent(pathParts[2]);
 document.getElementById("backlink").href = `/vaults/${vaultId}/page`;
 
 let currentThreadId = null;
+
+// カード render 用に、抽出結果ごとの候補情報を保持する
+// key: record_id → { candidates: [...], extraction: {...} }
+const extractionsByRecord = {};
 
 // ---------------------------------------------------------------------------
 // 日時の表示：保存値はUTC ISO-8601。表示だけ日本時間にする。
@@ -96,7 +104,7 @@ function renderEvidence(evidence) {
       <div class="evidence-meta">
         確認状態: ${escapeHtml(e.confirmation)} ／
         出典: ${escapeHtml(e.record_title)} ／
-        ID: <span class="hash">${escapeHtml(e.claim_id)}</span>
+        ID: <span class="hash">${escapeHtml((e.claim_id || "").slice(0, 8))}</span>
       </div>
       <div class="evidence-excerpt">抜粋: ${escapeHtml(e.excerpt)}</div>
     </div>`;
@@ -118,6 +126,282 @@ function renderMessage(m) {
   return div;
 }
 
+// ---------------------------------------------------------------------------
+// タスク②-b: システムメッセージ（保存・抽出結果の報告）
+// ---------------------------------------------------------------------------
+function renderSystemMessage(text) {
+  const div = document.createElement("div");
+  div.className = "message message-system";
+  div.innerHTML =
+    `<div class="message-sender">システム</div>` +
+    `<pre class="message-body">${escapeHtml(text)}</pre>`;
+  return div;
+}
+
+// ---------------------------------------------------------------------------
+// タスク②-b: 確認カード
+// カードの状態（承認済み／却下済み／承認待ち）は候補の status から導く。
+// メッセージ本文に状態を焼き込まないため、スレッドを開き直しても
+// 正しく再現され、二重に押せない。
+// ---------------------------------------------------------------------------
+async function fetchCandidateStatuses(candidateIds) {
+  // 各候補の状態を都度APIから読む（開き直した後の状態再現に使う）
+  const out = {};
+  for (const id of candidateIds) {
+    try {
+      const res = await fetch(`/api/vaults/${vaultId}/candidates/${id}`);
+      if (res.ok) {
+        const c = await res.json();
+        out[id] = c.status;
+      } else {
+        out[id] = "missing";
+      }
+    } catch (e) {
+      out[id] = "missing";
+    }
+  }
+  return out;
+}
+
+function renderCandidateCard(c) {
+  // c: {id, claim_text, stage, excerpt, speaker, source_type, status}
+  const div = document.createElement("div");
+  div.className = "claim-card";
+  div.dataset.candidateId = c.id;
+
+  const who = c.speaker || "（不明）";
+  div.innerHTML =
+    `<div class="claim-card-header">A段階の確認（候補ID: ${escapeHtml(c.id.slice(0, 8))}）</div>` +
+    `<div class="claim-card-claim" data-field="claim">${escapeHtml(c.claim_text)}</div>` +
+    `<div class="claim-card-meta">抜粋: 「${escapeHtml(c.excerpt)}」 ／ 誰が: ${escapeHtml(who)} ／ 出典種別: ${escapeHtml(c.source_type)}</div>` +
+    `<label class="claim-card-edit">主張文を修正:
+      <textarea rows="2" data-field="edit-text">${escapeHtml(c.claim_text)}</textarea>
+    </label>` +
+    `<label class="claim-card-stage">段階:
+      <select data-field="stage">
+        <option value="A"${c.stage === "A" ? " selected" : ""}>A</option>
+        <option value="B"${c.stage === "B" ? " selected" : ""}>B</option>
+        <option value="C"${c.stage === "C" ? " selected" : ""}>C</option>
+      </select>
+    </label>` +
+    `<div class="claim-card-actions">
+      <button type="button" data-action="approve">承認</button>
+      <button type="button" data-action="reject">却下</button>
+    </div>` +
+    `<div class="claim-card-result" hidden></div>`;
+
+  const actions = div.querySelector(".claim-card-actions");
+  const resultBox = div.querySelector(".claim-card-result");
+  const editText = div.querySelector('[data-field="edit-text"]');
+  const stageSel = div.querySelector('[data-field="stage"]');
+
+  function setDecisionLabel(label) {
+    // 承認済み／却下済み表示に差し替え、ボタンを無効化（二重に押せない）
+    actions.hidden = true;
+    editText.disabled = true;
+    stageSel.disabled = true;
+    resultBox.hidden = false;
+    resultBox.textContent = label;
+    resultBox.className = "claim-card-result " +
+      (label.indexOf("承認済み") === 0 ? "decision-approved" : "decision-rejected");
+  }
+
+  div._setStatus = function (status) {
+    if (status === "approved") setDecisionLabel("承認済み（台帳に入りました）");
+    else if (status === "rejected") setDecisionLabel("却下済み（台帳には入りません）");
+    // pending のときは何もしない（操作可能なまま）
+  };
+
+  actions.querySelector('[data-action="approve"]').addEventListener("click", async () => {
+    const btn = actions.querySelector('[data-action="approve"]');
+    btn.disabled = true;
+    const res = await fetch(
+      `/api/vaults/${vaultId}/candidates/${c.id}/approve`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          claim_text: editText.value,
+          stage: stageSel.value,
+        }),
+      }
+    );
+    if (res.ok) {
+      setDecisionLabel("承認済み（台帳に入りました）");
+    } else {
+      const data = await res.json().catch(() => null);
+      resultBox.hidden = false;
+      resultBox.className = "claim-card-result error";
+      resultBox.textContent = "承認に失敗しました: " + ((data && data.detail) || res.status);
+      btn.disabled = false;
+    }
+  });
+
+  actions.querySelector('[data-action="reject"]').addEventListener("click", async () => {
+    const btn = actions.querySelector('[data-action="reject"]');
+    btn.disabled = true;
+    const res = await fetch(
+      `/api/vaults/${vaultId}/candidates/${c.id}/reject`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
+    );
+    if (res.ok) {
+      setDecisionLabel("却下済み（台帳には入りません）");
+    } else {
+      const data = await res.json().catch(() => null);
+      resultBox.hidden = false;
+      resultBox.className = "claim-card-result error";
+      resultBox.textContent = "却下に失敗しました: " + ((data && data.detail) || res.status);
+      btn.disabled = false;
+    }
+  });
+
+  return div;
+}
+
+function renderStageBList(candidates) {
+  // B段階: 件数と一覧をまとめて表示し、「まとめて承認」ボタンを1つ置く
+  const div = document.createElement("div");
+  div.className = "claim-card claim-card-batch";
+  div.dataset.recordId = candidates[0] ? candidates[0].record_id : "";
+  const ids = candidates.map((c) => c.id);
+  div.innerHTML =
+    `<div class="claim-card-header">B段階の確認（${candidates.length}件）</div>` +
+    `<ul class="claim-batch-list">` +
+    candidates
+      .map(
+        (c) =>
+          `<li data-candidate-id="${escapeHtml(c.id)}">${escapeHtml(c.claim_text)}（抜粋: 「${escapeHtml(c.excerpt)}」）</li>`
+      )
+      .join("") +
+    `</ul>` +
+    `<div class="claim-card-actions"><button type="button" data-action="approve-all">まとめて承認</button></div>` +
+    `<div class="claim-card-result" hidden></div>`;
+
+  const actions = div.querySelector(".claim-card-actions");
+  const resultBox = div.querySelector(".claim-card-result");
+  div._setStatus = function (status) {
+    if (status === "approved") {
+      actions.hidden = true;
+      resultBox.hidden = false;
+      resultBox.className = "claim-card-result decision-approved";
+      resultBox.textContent = "まとめて承認済み（全件が台帳に入りました）";
+    }
+  };
+
+  actions.querySelector('[data-action="approve-all"]').addEventListener("click", async () => {
+    const btn = actions.querySelector('[data-action="approve-all"]');
+    btn.disabled = true;
+    const res = await fetch(`/api/vaults/${vaultId}/candidates/bulk-approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ candidate_ids: ids }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      resultBox.hidden = false;
+      resultBox.className = "claim-card-result decision-approved";
+      resultBox.textContent = `${data.approved.length}件をまとめて承認しました。`;
+      // 各項目の状態表示も更新
+      for (const li of div.querySelectorAll("li[data-candidate-id]")) {
+        li.classList.add("batch-approved");
+      }
+    } else {
+      const data = await res.json().catch(() => null);
+      resultBox.hidden = false;
+      resultBox.className = "claim-card-result error";
+      resultBox.textContent = "まとめて承認に失敗しました: " + ((data && data.detail) || res.status);
+      btn.disabled = false;
+    }
+  });
+
+  return div;
+}
+
+async function renderExtractionInto(box, recordId, extraction, extractionError) {
+  // 抽出結果から候補を読み、カードを並べる。
+  // 開き直した場合（extraction が null）は、原記録に紐づく候補をAPIから読み、
+  // 候補の status から状態を導いて描き直す（メッセージ本文に状態を焼き込まない）。
+  let candidates = [];
+  if (extraction && extraction.candidate_ids && extraction.candidate_ids.length > 0) {
+    for (const id of extraction.candidate_ids) {
+      try {
+        const res = await fetch(`/api/vaults/${vaultId}/candidates/${id}`);
+        if (res.ok) candidates.push(await res.json());
+      } catch (e) {
+        // 候補が読めない場合はスキップ
+      }
+    }
+  } else {
+    // 開き直し: 原記録に属する全状態の候補を読む
+    try {
+      const res = await fetch(`/api/vaults/${vaultId}/records/${recordId}/candidates`);
+      if (res.ok) candidates = await res.json();
+    } catch (e) {
+      // 候補が読めない場合はカードを描かない
+    }
+    // 候補が1件も無く、抽出失敗の理由があれば「再抽出」UIを出す（原記録は残っている）
+    if (candidates.length === 0 && extractionError) {
+      const errDiv = document.createElement("div");
+      errDiv.className = "claim-card extraction-error";
+      errDiv.innerHTML =
+        `<div class="claim-card-header">抽出に失敗しました</div>` +
+        `<div class="error">${escapeHtml(extractionError)}</div>` +
+        `<div class="claim-card-actions"><button type="button" data-action="reextract">再抽出</button></div>`;
+      errDiv.querySelector('[data-action="reextract"]').addEventListener("click", async () => {
+        const b = errDiv.querySelector('[data-action="reextract"]');
+        b.disabled = true;
+        const status = document.getElementById("chat-status");
+        status.textContent = "抽出中…";
+        const r2 = await fetch(
+          `/api/vaults/${vaultId}/records/${recordId}/reextract`,
+          { method: "POST" }
+        );
+        status.textContent = "";
+        b.disabled = false;
+        const d2 = await r2.json().catch(() => null);
+        if (r2.ok && d2 && d2.extraction) {
+          errDiv.remove();
+          await renderExtractionInto(box, recordId, d2.extraction, null);
+        } else if (d2 && d2.extraction_error) {
+          errDiv.querySelector(".error").textContent = d2.extraction_error;
+        }
+      });
+      box.appendChild(errDiv);
+      return;
+    }
+  }
+  if (candidates.length === 0) {
+    return;
+  }
+  const aList = candidates.filter((c) => c.stage === "A");
+  const bList = candidates.filter((c) => c.stage === "B");
+  const cList = candidates.filter((c) => c.stage === "C");
+
+  for (const c of aList) {
+    const card = renderCandidateCard(c);
+    box.appendChild(card);
+    card._setStatus(c.status);
+  }
+  if (bList.length > 0) {
+    const batch = renderStageBList(bList);
+    box.appendChild(batch);
+    // 全部承認済みなら、開き直した時も「まとめ承認済み」表示にする
+    if (bList.every((c) => c.status === "approved")) {
+      batch._setStatus("approved");
+    }
+  }
+  if (cList.length > 0) {
+    // C段階は件数だけ表示（カードは作らない・承認操作もない）
+    const div = document.createElement("div");
+    div.className = "claim-card claim-card-c-count";
+    div.innerHTML =
+      `<div class="claim-card-header">C段階（${cList.length}件）</div>` +
+      `<div class="note">雑談・感想・根拠のない推測は、確認カードを作りません（台帳にも入りません）。</div>`;
+    box.appendChild(div);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
 async function openThread(threadId) {
   currentThreadId = threadId;
   await loadThreads();
@@ -125,8 +409,22 @@ async function openThread(threadId) {
   const messages = await res.json();
   const box = document.getElementById("messages");
   box.innerHTML = "";
+
   for (const m of messages) {
-    box.appendChild(renderMessage(m));
+    if (m.sender === "システム") {
+      // システムメッセージを表示
+      box.appendChild(renderSystemMessage(m.body));
+
+      // evidence に record_id が含まれていれば、確認カードを再現する
+      // （カードの状態は候補の status から導く。メッセージ本文に状態は焼き込まない）
+      if (m.evidence && m.evidence.length > 0 && m.evidence[0].record_id) {
+        const recordId = m.evidence[0].record_id;
+        const extractionError = m.evidence[0].extraction_error || null;
+        await renderExtractionInto(box, recordId, null, extractionError);
+      }
+    } else {
+      box.appendChild(renderMessage(m));
+    }
   }
   box.scrollTop = box.scrollHeight;
 }
@@ -175,6 +473,110 @@ document.getElementById("chat-form").addEventListener("submit", async (e) => {
     status.textContent = "";
     sendBtn.disabled = false;
   }
+});
+
+// ---------------------------------------------------------------------------
+// タスク②-b: 資料投入フォーム（折りたたみ可）。投入 → 保存 → AI抽出 →
+// システムメッセージ＋確認カードをスレッド内に表示する。
+// 拒否されたら入力は全部画面に残り、理由が1回だけ表示される。
+// 成功したときだけフォームが空になる。
+// ---------------------------------------------------------------------------
+document.getElementById("ingest-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById("ingest-msg");
+  msg.textContent = "";
+
+  if (!currentThreadId) {
+    msg.textContent = "先にスレッドを作成してください（投入先のスレッドがありません）。";
+    return;
+  }
+
+  // 拒否時用にまず値を控える（入力は消さない）
+  const payload = {
+    title: document.getElementById("i-title").value,
+    kind: document.getElementById("i-kind").value,
+    body: document.getElementById("i-body").value,
+    source_note: "",
+    permission_confirmed: document.getElementById("i-permission").checked,
+    permission_basis: document.getElementById("i-basis").value,
+    thread_id: currentThreadId,  // システムメッセージ保存用
+  };
+
+  const btn = document.getElementById("ingest-btn");
+  btn.disabled = true;
+  const status = document.getElementById("chat-status");
+  status.textContent = "保存しました。抽出中…";
+
+  let res;
+  let data = null;
+  try {
+    res = await fetch(`/api/vaults/${vaultId}/ingest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    data = await res.json().catch(() => null);
+  } catch (networkErr) {
+    msg.textContent = "投入に失敗しました（サーバーとの通信に失敗）: " + networkErr;
+    status.textContent = "";
+    btn.disabled = false;
+    return;
+  }
+
+  status.textContent = "";
+  btn.disabled = false;
+
+  if (!res.ok) {
+    // 保存拒否（投入許可 unchecked など）: 入力は全部残し、理由は1回だけ表示
+    const reason = (data && data.detail) || `サーバーが拒否しました（HTTP ${res.status}）`;
+    msg.textContent = reason;
+    return;
+  }
+
+  // 成功: フォームを空にする（このときだけ）
+  e.target.reset();
+  msg.textContent = "";
+
+  const record = data.record;
+  const extraction = data.extraction;
+  const box = document.getElementById("messages");
+
+  // システムメッセージはサーバー側で保存されているので、そのまま描画する
+  if (data.system_message) {
+    box.appendChild(renderSystemMessage(data.system_message.body));
+  }
+
+  if (extraction && extraction.candidate_ids.length > 0) {
+    await renderExtractionInto(box, record.id, extraction);
+  } else if (data.extraction_error) {
+    // 抽出失敗: 原記録は残っている。理由と再抽出ボタンを出す
+    const errDiv = document.createElement("div");
+    errDiv.className = "claim-card extraction-error";
+    errDiv.innerHTML =
+      `<div class="claim-card-header">抽出に失敗しました</div>` +
+      `<div class="error">${escapeHtml(data.extraction_error)}</div>` +
+      `<div class="claim-card-actions"><button type="button" data-action="reextract">再抽出</button></div>`;
+    errDiv.querySelector('[data-action="reextract"]').addEventListener("click", async () => {
+      const b = errDiv.querySelector('[data-action="reextract"]');
+      b.disabled = true;
+      status.textContent = "抽出中…";
+      const r2 = await fetch(
+        `/api/vaults/${vaultId}/records/${record.id}/reextract`,
+        { method: "POST" }
+      );
+      status.textContent = "";
+      b.disabled = false;
+      const d2 = await r2.json().catch(() => null);
+      if (r2.ok && d2 && d2.extraction) {
+        errDiv.remove();
+        await renderExtractionInto(box, record.id, d2.extraction);
+      } else if (d2 && d2.extraction_error) {
+        errDiv.querySelector(".error").textContent = d2.extraction_error;
+      }
+    });
+    box.appendChild(errDiv);
+  }
+  box.scrollTop = box.scrollHeight;
 });
 
 (async function init() {

@@ -3,11 +3,15 @@
 HOST = "127.0.0.1"
 PORT = 8787
 
-# 保管庫ごとのDBを置くディレクトリ（プロジェクト直下）
+# 保管庫ごとのDBを置くディレクトリ（プロジェクト直下）。
+# テストや実サーバー確認では ACCOUNTABLE_VAULTS_DIR 環境変数で一時フォルダに
+# 差し替えられる（本物の vaults/ に保管庫が増えないようにする）。
 import os
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VAULTS_DIR = os.path.join(BASE_DIR, "vaults")
+VAULTS_DIR = os.environ.get(
+    "ACCOUNTABLE_VAULTS_DIR", os.path.join(BASE_DIR, "vaults")
+)
 
 # タスク③: AI接続（oMLXのOpenAI互換API）。不変条件: 秘密は環境変数から読む。
 # コード・DB・Gitには置かない。Ollama等に変える場合は環境変数だけ替えればよい。
