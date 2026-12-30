@@ -58,6 +58,58 @@ def connect(vault_id: str) -> sqlite3.Connection:
     return conn
 
 
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """タスク④以前のスキーマのDBを、現在のスキーマへ非破壊で移行する。
+
+    既存テーブルの行を更新・削除しない。列は存在確認後にだけ追加し、
+    台帳の既存主張には「有効」を既定値として設定する。テーブルは
+    CREATE TABLE IF NOT EXISTS で追加するので、何度実行しても安全である。
+    """
+    ledger_columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(claims_ledger)").fetchall()
+    }
+    ledger_additions = (
+        ("status", "TEXT NOT NULL DEFAULT '有効'"),
+        ("superseded_by_claim_id", "TEXT"),
+        ("superseded_reason", "TEXT"),
+        ("superseded_by", "TEXT"),
+        ("superseded_at", "TEXT"),
+    )
+    for column, definition in ledger_additions:
+        if column not in ledger_columns:
+            conn.execute(
+                f"ALTER TABLE claims_ledger ADD COLUMN {column} {definition}"
+            )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS contradictions (
+            id TEXT PRIMARY KEY,
+            vault_id TEXT NOT NULL,
+            claim_id_a TEXT NOT NULL,
+            claim_id_b TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT '未決着',
+            reason TEXT,
+            decided_by TEXT,
+            decided_at TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS recheck_marks (
+            id TEXT PRIMARY KEY,
+            vault_id TEXT NOT NULL,
+            claim_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            marked_by TEXT NOT NULL,
+            marked_at TEXT NOT NULL
+        )
+        """
+    )
+
+
 def _init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -126,7 +178,38 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             approved_by TEXT NOT NULL,
             approved_at TEXT NOT NULL,
             edited INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            -- タスク④: 状態（有効 / 置き換え済み）
+            status TEXT NOT NULL DEFAULT '有効',
+            -- タスク④: 置き換え済みになったとき、置き換えた新しい主張への参照
+            superseded_by_claim_id TEXT,
+            -- タスク④: 置き換えの理由と決めた人・日時
+            superseded_reason TEXT,
+            superseded_by TEXT,
+            superseded_at TEXT
+        );
+
+        -- タスク④: 矛盾リンク（両方残して矛盾として保持する場合の記録）
+        CREATE TABLE IF NOT EXISTS contradictions (
+            id TEXT PRIMARY KEY,
+            vault_id TEXT NOT NULL,
+            claim_id_a TEXT NOT NULL,
+            claim_id_b TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT '未決着', -- 未決着 / 決着済み
+            reason TEXT, -- 理由や決着条件
+            decided_by TEXT,
+            decided_at TEXT,
             created_at TEXT NOT NULL
+        );
+
+        -- タスク④: 要再確認の印（確認した Marks。回答自体は変えない）
+        CREATE TABLE IF NOT EXISTS recheck_marks (
+            id TEXT PRIMARY KEY,
+            vault_id TEXT NOT NULL,
+            claim_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            marked_by TEXT NOT NULL,
+            marked_at TEXT NOT NULL
         );
             -- タスク③: スレッド（保管庫に属する）。メッセージは追記のみ。
             CREATE TABLE IF NOT EXISTS threads (
@@ -163,6 +246,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             END;
         """
     )
+    _migrate_schema(conn)
     conn.commit()
 
 
@@ -617,13 +701,15 @@ def restore_claim(vault_id: str, candidate_id: str, stage: str) -> dict:
     return _attach_record_title(vault_id, get_claim_candidate(vault_id, candidate_id))
 
 
-def list_ledger(vault_id: str) -> list[dict]:
-    """台帳一覧。承認済みの主張だけを返す（不変条件）。"""
+def list_ledger(vault_id: str, include_superseded: bool = False) -> list[dict]:
+    """台帳一覧。既定は有効な主張だけを返す。include_superseded=True の場合は
+    置き換え済みも含む（履歴として見られるようにするため）。"""
     conn = connect(vault_id)
-    rows = conn.execute(
-        "SELECT * FROM claims_ledger WHERE vault_id = ? ORDER BY approved_at",
-        (vault_id,),
-    ).fetchall()
+    query = "SELECT * FROM claims_ledger WHERE vault_id = ?"
+    if not include_superseded:
+        query += " AND status = '有効'"
+    query += " ORDER BY approved_at"
+    rows = conn.execute(query, (vault_id,)).fetchall()
     conn.close()
     out = []
     for r in rows:
@@ -643,6 +729,394 @@ def get_ledger_entry(vault_id: str, ledger_id: str) -> dict | None:
     ).fetchone()
     conn.close()
     return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# タスク④: 矛盾の検出と決着、手動訂正、影響一覧
+# ---------------------------------------------------------------------------
+
+
+def list_contradictions(
+    vault_id: str, status: str | None = None
+) -> list[dict]:
+    """矛盾リンクの一覧。status で絞り込める（未決着 / 決着済み）。
+
+    両端の主張（新しい方・古い方）の写しも含めて返す。
+    """
+    conn = connect(vault_id)
+    if status is None:
+        rows = conn.execute(
+            "SELECT * FROM contradictions WHERE vault_id = ? ORDER BY created_at",
+            (vault_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM contradictions WHERE vault_id = ? AND status = ? ORDER BY created_at",
+            (vault_id, status),
+        ).fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        d = dict(r)
+        a = get_ledger_entry(vault_id, d["claim_id_a"])
+        b = get_ledger_entry(vault_id, d["claim_id_b"])
+        d["claim_a_text"] = a["claim_text"] if a else None
+        d["claim_b_text"] = b["claim_text"] if b else None
+        out.append(d)
+    return out
+
+
+def get_contradiction(vault_id: str, contradiction_id: str) -> dict | None:
+    conn = connect(vault_id)
+    row = conn.execute(
+        "SELECT * FROM contradictions WHERE id = ? AND vault_id = ?",
+        (contradiction_id, vault_id),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def create_contradiction(
+    vault_id: str, claim_id_a: str, claim_id_b: str, reason: str = ""
+) -> dict:
+    """矛盾リンクを作成する。両方の主張が有効な場合のみ作成できる。"""
+    claim_a = get_ledger_entry(vault_id, claim_id_a)
+    claim_b = get_ledger_entry(vault_id, claim_id_b)
+    if claim_a is None or claim_b is None:
+        raise ValueError("無効な主張IDが指定されました。")
+    if claim_a.get("status") != "有効" or claim_b.get("status") != "有効":
+        raise ValueError("置き換え済みの主張は矛盾リンクを作成できません。")
+
+    contradiction_id = str(uuid.uuid4())
+    now = now_iso()
+    conn = connect(vault_id)
+    conn.execute(
+        """
+        INSERT INTO contradictions
+            (id, vault_id, claim_id_a, claim_id_b, status, reason, created_at)
+        VALUES (?, ?, ?, ?, '未決着', ?, ?)
+        """,
+        (contradiction_id, vault_id, claim_id_a, claim_id_b, reason, now),
+    )
+    conn.commit()
+    conn.close()
+    return get_contradiction(vault_id, contradiction_id)
+
+
+def resolve_contradiction(
+    vault_id: str,
+    contradiction_id: str,
+    decision: str,
+    decided_by: str,
+    reason: str | None = None,
+) -> dict:
+    """矛盾を人が解決する。decision: 'replace', 'keep_both', 'reject_new' のいずれか。
+
+    不変条件1: 台帳の主張は書き換えない。置き換える場合は
+    「新しい主張（台帳エントリ）を作り、古い方を置き換え済みとして参照を残す」。
+
+    - 'replace': claim_b を有効な新しい主張として残し、claim_a を
+      置き換え済み（superseded_by_claim_id = claim_b）にする。
+      claim_b が候補のまま（台帳にない）場合は、ここで新しい台帳エントリを作る。
+    - 'keep_both': 両方を有効のまま残す（未決着のままではなく決着済みとして記録）。
+    - 'reject_new': claim_b を却下し、claim_a だけを有効のまま残す。
+      claim_b が候補の場合は rejected に、台帳エントリの場合は置き換え済みにしない
+      （却下なので何もしない）まま、矛盾を決着済みとして記録する。
+    """
+    conn = connect(vault_id)
+    c = conn.execute(
+        "SELECT * FROM contradictions WHERE id = ? AND vault_id = ?",
+        (contradiction_id, vault_id),
+    ).fetchone()
+    if c is None:
+        conn.close()
+        raise ValueError("矛盾が見つかりません。")
+    if c["status"] != "未決着":
+        conn.close()
+        raise ValueError("すでに解決済みの矛盾です。")
+
+    now = now_iso()
+    claim_a_id = c["claim_id_a"]  # 古い（既存の）主張
+    claim_b_id = c["claim_id_b"]  # 新しい主張
+
+    def _ledger_row(claim_id: str):
+        return conn.execute(
+            "SELECT * FROM claims_ledger WHERE id = ? AND vault_id = ?",
+            (claim_id, vault_id),
+        ).fetchone()
+
+    if decision == "replace":
+        row_b = _ledger_row(claim_b_id)
+        if row_b is None:
+            # claim_b は候補のまま → 新しい台帳エントリとして承認する。
+            cand = conn.execute(
+                "SELECT * FROM claims_candidates WHERE id = ? AND vault_id = ?",
+                (claim_b_id, vault_id),
+            ).fetchone()
+            if cand is None:
+                conn.close()
+                raise ValueError("新しい主張の候補が見つかりません。")
+            if cand["status"] not in ("pending", "approved"):
+                conn.close()
+                raise ValueError("新しい主張の候補は承認できません。")
+            new_ledger_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO claims_ledger
+                    (id, vault_id, candidate_id, claim_text, stage, record_id, excerpt,
+                     speaker, occurred_at, source_type, confirmation,
+                     approved_by, approved_at, edited, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    new_ledger_id,
+                    vault_id,
+                    cand["id"],
+                    cand["claim_text"],
+                    cand["stage"],
+                    cand["record_id"],
+                    cand["excerpt"],
+                    cand["speaker"],
+                    cand["occurred_at"],
+                    cand["source_type"],
+                    "確定",
+                    decided_by,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE claims_candidates SET status = 'approved' WHERE id = ?",
+                (cand["id"],),
+            )
+            claim_b_id = new_ledger_id
+
+        # 古い主張を置き換え済みとして参照を残す（削除・書き換えはしない）
+        conn.execute(
+            """
+            UPDATE claims_ledger
+            SET status = '置き換え済み',
+                superseded_by_claim_id = ?,
+                superseded_reason = ?,
+                superseded_by = ?,
+                superseded_at = ?
+            WHERE id = ?
+            """,
+            (claim_b_id, reason or "矛盾の解決により置き換え", decided_by, now, claim_a_id),
+        )
+        conn.execute(
+            "UPDATE contradictions SET status = '決着済み', decided_by = ?, decided_at = ?, reason = ? WHERE id = ?",
+            (decided_by, now, reason or "矛盾の解決により置き換え", contradiction_id),
+        )
+    elif decision == "keep_both":
+        # 両方を有効のまま残す（会話上も矛盾として提示し続けるが、矛盾記録は決着済み）
+        conn.execute(
+            "UPDATE contradictions SET status = '決着済み', decided_by = ?, decided_at = ?, reason = ? WHERE id = ?",
+            (decided_by, now, reason or "両方残す（矛盾として保持）", contradiction_id),
+        )
+    elif decision == "reject_new":
+        # 新しい主張を却下する。
+        # 不変条件2: 台帳の主張は削除も書き換えもしない。
+        # 却下した主張が回答の根拠に残るのは仕様違反なので、
+        # 台帳に入っている新しい主張は状態を「却下」にする。
+        ledger_row = _ledger_row(claim_b_id)
+        if ledger_row is not None:
+            # 台帳に入っている場合は「却下」状態にする（理由・決めた人・日時を残す）
+            conn.execute(
+                """
+                UPDATE claims_ledger
+                SET status = '却下',
+                    superseded_reason = ?,
+                    superseded_by = ?,
+                    superseded_at = ?
+                WHERE id = ?
+                """,
+                (reason or "矛盾の解決により却下", decided_by, now, claim_b_id),
+            )
+        else:
+            # 候補のままなら rejected にする
+            cand_row = conn.execute(
+                "SELECT * FROM claims_candidates WHERE id = ? AND vault_id = ?",
+                (claim_b_id, vault_id),
+            ).fetchone()
+            if cand_row is not None and cand_row["status"] == "pending":
+                conn.execute(
+                    "UPDATE claims_candidates SET status = 'rejected' WHERE id = ?",
+                    (claim_b_id,),
+                )
+        conn.execute(
+            "UPDATE contradictions SET status = '決着済み', decided_by = ?, decided_at = ?, reason = ? WHERE id = ?",
+            (decided_by, now, reason or "新しい方を却下", contradiction_id),
+        )
+    else:
+        conn.close()
+        raise ValueError(f"不明な決定です: {decision}")
+
+    conn.commit()
+    conn.close()
+    return get_contradiction(vault_id, contradiction_id)
+
+
+def list_recheck_messages(vault_id: str, claim_id: str) -> list[dict]:
+    """指定された主張を根拠にした過去のAI回答の一覧（要再確認）。
+
+    現在「置き換え済み」または「却下」状態の台帳主張だけを対象にする。
+    不変条件4: 過去の回答本文と根拠の写しは書き換えない。
+    ここでは「影響を受ける回答の一覧」だけを返す。
+    """
+    import json
+
+    entry = get_ledger_entry(vault_id, claim_id)
+    if entry is None or entry.get("status") not in ("置き換え済み", "却下"):
+        return []
+
+    conn = connect(vault_id)
+    rows = conn.execute(
+        "SELECT * FROM messages WHERE vault_id = ? AND sender = 'AI' ORDER BY created_at",
+        (vault_id,),
+    ).fetchall()
+    # 各回答の直前の質問文（同じスレッドの人間の発言）を引くために、
+    # 全メッセージを時系列で保持する。
+    all_rows = conn.execute(
+        "SELECT id, thread_id, sender, body, created_at FROM messages "
+        "WHERE vault_id = ? ORDER BY created_at",
+        (vault_id,),
+    ).fetchall()
+    conn.close()
+
+    # message_id → 直前の質問文
+    question_of: dict[str, str | None] = {}
+    last_human: dict[str, str | None] = {}
+    for r in all_rows:
+        d = dict(r)
+        if d["sender"] != "AI":
+            last_human[d["thread_id"]] = d["body"]
+        else:
+            question_of[d["id"]] = last_human.get(d["thread_id"])
+
+    # 要再確認の印（marked）を引く
+    marks = list_recheck_marks(vault_id)
+    marked_ids = {(m["claim_id"], m["message_id"]) for m in marks}
+
+    results = []
+    for r in rows:
+        d = dict(r)
+        evidence = json.loads(d.get("evidence_json") or "[]")
+        # evidence に claim_id が含まれているか確認
+        for ev in evidence:
+            if ev.get("claim_id") == claim_id:
+                results.append(
+                    {
+                        "message_id": d["id"],
+                        "thread_id": d["thread_id"],
+                        "question": question_of.get(d["id"]),
+                        "answer_body": d["body"],
+                        "created_at": d["created_at"],
+                        "marked": (claim_id, d["id"]) in marked_ids,
+                    }
+                )
+                break
+    return results
+
+
+def mark_recheck(
+    vault_id: str, claim_id: str, message_id: str, marked_by: str
+) -> dict:
+    """要再確認の印を付ける。"""
+    mark_id = str(uuid.uuid4())
+    now = now_iso()
+    conn = connect(vault_id)
+    conn.execute(
+        """
+        INSERT INTO recheck_marks
+            (id, vault_id, claim_id, message_id, marked_by, marked_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (mark_id, vault_id, claim_id, message_id, marked_by, now),
+    )
+    conn.commit()
+    conn.close()
+    return {"id": mark_id, "marked_at": now}
+
+
+def list_recheck_marks(vault_id: str) -> list[dict]:
+    """保管庫内の要再確認の印の一覧。"""
+    conn = connect(vault_id)
+    rows = conn.execute(
+        "SELECT * FROM recheck_marks WHERE vault_id = ? ORDER BY marked_at",
+        (vault_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def manual_correction(
+    vault_id: str,
+    original_ledger_id: str,
+    new_claim_text: str,
+    reason: str,
+    decided_by: str,
+    new_record_id: str | None = None,
+) -> dict:
+    """手動訂正: 元の主張を置き換え、新しい主張を作る。
+    - 訂正は新しい主張を作り、元を置き換え済みにする。
+    - 出典は元の主張の出典を引き継ぐか、新しい原記録を選べる。
+    """
+    original = get_ledger_entry(vault_id, original_ledger_id)
+    if original is None:
+        raise ValueError("元の主張が見つかりません。")
+    if original.get("status") != "有効":
+        raise ValueError("置き換え済みの主張は訂正できません。")
+
+    # 新しい主張の候補を作成して承認する
+    # 出典の決定:
+    record_id = new_record_id if new_record_id else original["record_id"]
+    excerpt = original["excerpt"]  # とりあえず元の抜粋を使う。新しい原記録の場合は別途処理が必要
+    speaker = original["speaker"]
+    occurred_at = original["occurred_at"]
+    source_type = original["source_type"]
+
+    # 新しい候補を作成
+    cand = create_claim_candidate(
+        vault_id,
+        claim_text=new_claim_text,
+        stage=original["stage"],  # 元の段階を継承
+        record_id=record_id,
+        excerpt=excerpt,
+        speaker=speaker,
+        occurred_at=occurred_at,
+        source_type=source_type,
+    )
+
+    # 新しい候補を承認
+    approved = approve_claim(
+        vault_id,
+        cand["id"],
+        claim_text=new_claim_text,
+        stage=original["stage"],
+        confirmation=original["confirmation"],
+        approver=decided_by,
+    )
+
+    # 元の主張を置き換え済みにする
+    now = now_iso()
+    conn = connect(vault_id)
+    conn.execute(
+        """
+        UPDATE claims_ledger
+        SET status = '置き換え済み',
+            superseded_by_claim_id = ?,
+            superseded_reason = ?,
+            superseded_by = ?,
+            superseded_at = ?
+        WHERE id = ?
+        """,
+        (approved["id"], reason, decided_by, now, original_ledger_id),
+    )
+    conn.commit()
+    conn.close()
+
+    return approved
 
 
 # ---------------------------------------------------------------------------

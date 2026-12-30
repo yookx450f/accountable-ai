@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import chat, config, db, extract
+from . import chat, config, contradiction, db, extract
 
 app = FastAPI(title="責任を持つAI MVP — 保管庫と原記録保存")
 
@@ -74,6 +74,28 @@ class BulkApproveBody(BaseModel):
     candidate_ids: list[str]
     confirmation: str = "確定"
     approver: str = db.DEFAULT_APPROVER
+
+
+class ContradictionResolveBody(BaseModel):
+    # タスク④: 人が矛盾を解決する。decision: replace / keep_both / reject_new
+    decision: str
+    decided_by: str = db.DEFAULT_APPROVER
+    reason: str | None = None
+
+
+class CorrectionBody(BaseModel):
+    # タスク④: 手動訂正。元の主張を置き換え、新しい主張を作る。
+    new_claim_text: str
+    reason: str
+    decided_by: str = db.DEFAULT_APPROVER
+    new_record_id: str | None = None
+
+
+class RecheckMarkBody(BaseModel):
+    # タスク④: 要再確認の印。回答本文は書き換えない。
+    claim_id: str
+    message_id: str
+    marked_by: str = db.DEFAULT_APPROVER
 
 
 @app.get("/", include_in_schema=False)
@@ -201,7 +223,7 @@ def api_update_candidate(vault_id: str, candidate_id: str, body: CandidateUpdate
 def api_approve_candidate(vault_id: str, candidate_id: str, body: ApproveBody):
     _require_candidate(vault_id, candidate_id)
     try:
-        return db.approve_claim(
+        entry = db.approve_claim(
             vault_id,
             candidate_id,
             claim_text=body.claim_text,
@@ -211,6 +233,27 @@ def api_approve_candidate(vault_id: str, candidate_id: str, body: ApproveBody):
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+    # タスク④: A段階候補の承認時に、既存の有効主張との矛盾を検出する。
+    # AIの自動解決はしない（不変条件2）。検出された場合のみ未決着の
+    # 矛盾リンクを作り、返答に contradiction_checks を含める。
+    candidate = db.get_claim_candidate(vault_id, candidate_id)
+    stage = entry.get("stage") or (candidate["stage"] if candidate else "")
+    contradictions_created = []
+    contradiction_check_failed = False
+    if stage == "A":
+        try:
+            contradictions_created = contradiction.detect_contradictions(
+                vault_id, entry["id"]
+            )
+        except (ValueError, chat.LLMError):
+            # 検出の失敗は承認を取り消さない。ただし「矛盾確認ができなかった」
+            # ことを画面に伝えるためのフラグを立てる（受け入れ条件g）。
+            contradiction_check_failed = True
+    if contradictions_created:
+        entry["contradictions_created"] = contradictions_created
+    entry["contradiction_check_failed"] = contradiction_check_failed
+    return entry
 
 
 @app.post("/api/vaults/{vault_id}/candidates/{candidate_id}/reject")
@@ -264,10 +307,11 @@ def api_bulk_approve(vault_id: str, body: BulkApproveBody):
 
 
 @app.get("/api/vaults/{vault_id}/ledger")
-def api_list_ledger(vault_id: str):
+def api_list_ledger(vault_id: str, include_superseded: bool = False):
     if db.get_vault(vault_id) is None:
         raise HTTPException(status_code=404, detail="保管庫が見つかりません")
-    return db.list_ledger(vault_id)
+    # include_superseded=true で置き換え済み（履歴）も見えるようにする
+    return db.list_ledger(vault_id, include_superseded=include_superseded)
 
 
 @app.get("/api/vaults/{vault_id}/ledger/{ledger_id}")
@@ -461,3 +505,101 @@ def api_send_message(vault_id: str, thread_id: str, body: ChatSend):
         "ai_message": ai_msg,
         "status": result["status"],
     }
+
+
+# ---------------------------------------------------------------------------
+# タスク④: 矛盾の表示と解決・手動訂正・要再確認（インパクトリスト）
+# AIは自動で矛盾を解決しない。人の決定だけを記録する。
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/vaults/{vault_id}/contradictions")
+def api_list_contradictions(vault_id: str, status: str | None = None):
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    if status is not None and status not in ("未決着", "決着済み"):
+        raise HTTPException(status_code=400, detail="statusは未決着または決着済みです")
+    return db.list_contradictions(vault_id, status=status)
+
+
+@app.post("/api/vaults/{vault_id}/contradictions/{contradiction_id}/resolve")
+def api_resolve_contradiction(
+    vault_id: str, contradiction_id: str, body: ContradictionResolveBody
+):
+    """矛盾を人が解決する。decision: replace / keep_both / reject_new。
+
+    解決後、置き換わった主張を根拠にした過去の回答を要再確認として
+    一覧化できるようにする（回答本文は書き換えない）。
+    """
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    try:
+        resolved = db.resolve_contradiction(
+            vault_id, contradiction_id, body.decision, body.decided_by, body.reason
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # 置き換えた場合、古い主張への再確認マーク用の影響リストを返す
+    affected = []
+    if body.decision == "replace":
+        old_claim_id = None
+        for c in db.list_contradictions(vault_id):
+            if c["id"] == contradiction_id:
+                old_claim_id = c["claim_id_a"]
+                break
+        if old_claim_id:
+            affected = db.list_recheck_messages(vault_id, old_claim_id)
+    resolved["affected_answers"] = affected
+    return resolved
+
+
+@app.get("/api/vaults/{vault_id}/ledger/{ledger_id}/recheck")
+def api_list_recheck_for_claim(vault_id: str, ledger_id: str):
+    """指定された主張を根拠にした過去のAI回答（要再確認）の一覧。"""
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    if db.get_ledger_entry(vault_id, ledger_id) is None:
+        raise HTTPException(status_code=404, detail="台帳の項目が見つかりません")
+    return db.list_recheck_messages(vault_id, ledger_id)
+
+
+@app.post("/api/vaults/{vault_id}/recheck-marks", status_code=201)
+def api_mark_recheck(vault_id: str, body: RecheckMarkBody):
+    """要再確認の印を付ける。回答本文と根拠の写しは変えない。"""
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    return db.mark_recheck(vault_id, body.claim_id, body.message_id, body.marked_by)
+
+
+@app.get("/api/vaults/{vault_id}/recheck-marks")
+def api_list_recheck_marks(vault_id: str):
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    return db.list_recheck_marks(vault_id)
+
+
+@app.post("/api/vaults/{vault_id}/ledger/{ledger_id}/correct")
+def api_manual_correction(vault_id: str, ledger_id: str, body: CorrectionBody):
+    """手動訂正: 元の主張を置き換え、新しい主張を作る。
+
+    不変条件1: 元の主張は消さず・書き換えず、置き換え済みとして残す。
+    """
+    if db.get_vault(vault_id) is None:
+        raise HTTPException(status_code=404, detail="保管庫が見つかりません")
+    try:
+        new_entry = db.manual_correction(
+            vault_id,
+            ledger_id,
+            body.new_claim_text,
+            body.reason,
+            body.decided_by,
+            new_record_id=body.new_record_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # 訂正された元主张を根拠にした過去の回答を「要再確認」として返す
+    affected = db.list_recheck_messages(vault_id, ledger_id)
+    new_entry["affected_answers"] = affected
+    return new_entry

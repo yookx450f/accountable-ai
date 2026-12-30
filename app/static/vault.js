@@ -356,10 +356,16 @@ document.getElementById("bulk-approve-btn").addEventListener("click", async () =
 });
 
 // ---------------------------------------------------------------------------
-// タスク②-a: 台帳一覧（承認済みだけ）
+// タスク②-a: 台帳一覧。タスク④: 既定は有効な主張だけ。
+// 「置き換え済みも見る」で履歴（置き換え前の主張）も表示する。
+// 各行に「訂正」ボタンを付け、手動訂正できる。
 // ---------------------------------------------------------------------------
+let ledgerIncludeSuperseded = false;
+
 async function loadLedger() {
-  const res = await fetch(`/api/vaults/${vaultId}/ledger`);
+  const res = await fetch(
+    `/api/vaults/${vaultId}/ledger?include_superseded=${ledgerIncludeSuperseded}`
+  );
   const entries = await res.json();
   const tbody = document.getElementById("ledger-list");
   tbody.innerHTML = "";
@@ -371,6 +377,11 @@ async function loadLedger() {
     if (e.edited && e.original_candidate_text) {
       textCell += `<details><summary>元の候補文面を見る</summary>${escapeHtml(e.original_candidate_text)}</details>`;
     }
+    if (e.status === "置き換え済み") {
+      textCell +=
+        `<div class="superseded-note">置き換え済み（${escapeHtml(e.superseded_at || "")}）` +
+        `理由: ${escapeHtml(e.superseded_reason || "（理由なし）")} ／ 決めた人: ${escapeHtml(e.superseded_by || "（不明）")}</div>`;
+    }
     tr.innerHTML = `
       <td>${textCell}</td>
       <td>${escapeHtml(e.stage)}</td>
@@ -380,8 +391,110 @@ async function loadLedger() {
       <td>${escapeHtml(e.confirmation)}</td>
       <td>${escapeHtml(e.approved_by)}</td>
       <td>${jst(e.approved_at)}</td>
+      <td class="ops"></td>
     `;
+    const ops = tr.querySelector(".ops");
+    if (e.status === "有効") {
+      // 手動訂正: 元の主張を置き換え、新しい主張を作る（元は履歴として残る）
+      const btnCorrect = document.createElement("button");
+      btnCorrect.type = "button";
+      btnCorrect.textContent = "訂正";
+      btnCorrect.addEventListener("click", () => openCorrectionForm(e, ops));
+      ops.appendChild(btnCorrect);
+    }
     tbody.appendChild(tr);
+  }
+}
+
+function openCorrectionForm(entry, opsCell) {
+  // 手動訂正フォーム（インライン）。文面と理由を入力して送信する。
+  opsCell.innerHTML = "";
+  const form = document.createElement("div");
+  form.className = "correction-form";
+  form.innerHTML =
+    `<label>新しい主張文: <textarea rows="2"></textarea></label>` +
+    `<label>訂正の理由: <input type="text" /></label>` +
+    `<button type="button" data-action="submit">訂正する</button>` +
+    `<button type="button" data-action="cancel">キャンセル</button>` +
+    `<div class="correction-msg"></div>`;
+  opsCell.appendChild(form);
+  const textarea = form.querySelector("textarea");
+  const reasonInput = form.querySelector('input[type="text"]');
+  const msgBox = form.querySelector(".correction-msg");
+  form.querySelector('[data-action="cancel"]').addEventListener("click", () => loadLedger());
+  form.querySelector('[data-action="submit"]').addEventListener("click", async () => {
+    const data = await apiPost(`/api/vaults/${vaultId}/ledger/${entry.id}/correct`, {
+      new_claim_text: textarea.value,
+      reason: reasonInput.value,
+    });
+    if (!data) {
+      msgBox.textContent = document.getElementById("candidates-msg").textContent;
+      return;
+    }
+    msgBox.textContent =
+      "訂正しました。元の主張は置き換え済みとして残ります。" +
+      (data.affected_answers && data.affected_answers.length > 0
+        ? ` 過去の回答 ${data.affected_answers.length} 件が要再確認です。`
+        : "");
+    loadLedger();
+  });
+}
+
+// 「置き換え済みも見る」トグル
+const ledgerToggle = document.getElementById("ledger-superseded-toggle");
+if (ledgerToggle) {
+  ledgerToggle.addEventListener("change", () => {
+    ledgerIncludeSuperseded = ledgerToggle.checked;
+    loadLedger();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// タスク④: 要再確認リスト（訂正・置き換えで影響を受けた過去の回答）
+// 回答本文と根拠の写しは書き換えない。「要再確認」の印だけを付ける。
+// ---------------------------------------------------------------------------
+async function loadRecheckList() {
+  const section = document.getElementById("recheck-section");
+  const list = document.getElementById("recheck-list");
+  if (!section || !list) return;
+  try {
+    // 置き換え済みの主張を除外すると、まさに再確認が必要な影響一覧が消えるため
+    // 置き換え済みも含めて取得する（受け入れ条件f）。
+    const res = await fetch(`/api/vaults/${vaultId}/ledger?include_superseded=true`);
+    const entries = await res.json();
+    list.innerHTML = "";
+    let any = false;
+    for (const e of entries) {
+      const r = await fetch(`/api/vaults/${vaultId}/ledger/${e.id}/recheck`);
+      if (!r.ok) continue;
+      const affected = await r.json();
+      for (const a of affected) {
+        // 再確認済みは未確認一覧から除外する（マーク自体は保持する）
+        if (a.marked) continue;
+        any = true;
+        const li = document.createElement("li");
+        li.innerHTML =
+          `<div>主張「${escapeHtml(e.claim_text)}」を根拠にした回答（${escapeHtml(jst(a.created_at))}）</div>` +
+          `<div class="note">質問: ${escapeHtml(a.question || "（不明）")}</div>`;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "再確認済みにする";
+        btn.addEventListener("click", async () => {
+          await apiPost(`/api/vaults/${vaultId}/recheck-marks`, {
+            claim_id: e.id,
+            message_id: a.message_id,
+          });
+          loadRecheckList();
+        });
+        li.appendChild(btn);
+        list.appendChild(li);
+      }
+    }
+    section.hidden = !any;
+    const empty = document.getElementById("recheck-empty");
+    if (empty) empty.hidden = any;
+  } catch (err) {
+    // 取得失敗時は無視（他セクションは動くまま）
   }
 }
 
@@ -389,3 +502,4 @@ loadVault();
 loadRecords();
 loadCandidates();
 loadLedger();
+loadRecheckList();

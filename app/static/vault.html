@@ -108,14 +108,22 @@
 </section>
 
 <section>
-<h2>台帳一覧（承認済みだけ）</h2>
+<h2>台帳一覧（有効な主張）</h2>
+<p><label class="checkbox"><input type="checkbox" id="ledger-superseded-toggle"> 置き換え済みも見る（履歴）</label></p>
 <table>
   <thead>
-    <tr><th>主張文</th><th>段階</th><th>誰が・いつ</th><th>出典（原記録タイトル／抜粋）</th><th>出典種別</th><th>確認状態</th><th>承認者</th><th>承認日時</th></tr>
+    <tr><th>主張文</th><th>段階</th><th>誰が・いつ</th><th>出典（原記録タイトル／抜粋）</th><th>出典種別</th><th>主張の確認</th><th>承認者</th><th>承認日時</th><th>操作</th></tr>
   </thead>
   <tbody id="ledger-list"></tbody>
 </table>
 </section>
+
+<section id="recheck-section" hidden>
+<h2>要再確認（影響を受けた過去の回答）</h2>
+<p class="note">主張の訂正・置き換えにより、過去のAI回答の見直しが必要です。回答本文そのものは書き換えていません。</p>
+<ul id="recheck-list"></ul>
+</section>
+<p id="recheck-empty" class="note" hidden>要再確認の回答はありません。</p>
 
 <script src="/static/vault.js"></script>
 </body>

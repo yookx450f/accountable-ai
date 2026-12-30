@@ -99,6 +99,32 @@ pre.message-body {
 .claim-card-result { margin-top: 0.4rem; font-weight: bold; }
 .decision-approved { color: #1a7f37; }
 .decision-rejected { color: #b00020; }
+.claim-card-result.warning { color: #b35c00; }
+.contradiction-result.decision-made { color: #1a7f37; font-weight: bold; }
+.contradiction-result.error { color: #b00020; font-weight: bold; }
+
+/* タスク④: 矛盾カードと要再確認 */
+.contradiction-card {
+  border: 2px solid #b00020;
+  border-radius: 8px;
+  padding: 0.8rem;
+  margin: 0.8rem 0;
+  background: #fff5f5;
+}
+.contradiction-card .claim-card-header { color: #b00020; }
+.contradiction-claims { margin: 0.4rem 0; }
+.contradiction-claim { margin: 0.2rem 0; padding: 0.3rem; background: #fff; border-radius: 4px; }
+.contradiction-reason { font-size: 0.9em; color: #555; margin: 0.3rem 0; }
+.contradiction-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.4rem; }
+.contradiction-result { margin-top: 0.4rem; font-weight: bold; }
+.decision-made { color: #1a7f37; }
+.contradiction-badge { color: #b00020; font-weight: bold; font-size: 0.85em; }
+.superseded-note { color: #888; font-size: 0.85em; margin-top: 0.2rem; }
+.correction-form { display: flex; flex-direction: column; gap: 0.3rem; min-width: 260px; }
+.correction-form textarea, .correction-form input { width: 100%; box-sizing: border-box; }
+.correction-msg { font-size: 0.9em; }
+.recheck-section, #recheck-section { margin-top: 1rem; }
+#recheck-list li { margin-bottom: 0.6rem; }
 .claim-card button:disabled { opacity: 0.5; cursor: default; }
 
 .claim-card-batch { border-left: 3px solid #4a7edb; }

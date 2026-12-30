@@ -93,16 +93,21 @@ document.getElementById("new-thread-btn").addEventListener("click", async () => 
 // ---------------------------------------------------------------------------
 function renderEvidence(evidence) {
   // 根拠表示。保存された写し（回答した時点の主張文・抜粋・確認状態・
-  // 原記録タイトル）をそのまま表示する。
+  // 原記録タイトル）をそのまま表示する。タスク④: 文言を
+  // 「主張の確認：確認済み／未確認」に修正し、矛盾フラグを表示する。
   if (!evidence || evidence.length === 0) {
     return '<div class="evidence"><strong>根拠：なし（記録からは決められない）</strong></div>';
   }
   let html = '<div class="evidence"><strong>根拠：</strong>';
   for (const e of evidence) {
+    const confLabel = e.confirmation === "確定" ? "確認済み" : "未確認";
+    const contradictionBadge = e.is_contradiction
+      ? ' <span class="contradiction-badge">※未決着の矛盾あり</span>'
+      : "";
     html += `<div class="evidence-item">
-      <div class="evidence-claim">${escapeHtml(e.claim_text)}</div>
+      <div class="evidence-claim">${escapeHtml(e.claim_text)}${contradictionBadge}</div>
       <div class="evidence-meta">
-        確認状態: ${escapeHtml(e.confirmation)} ／
+        主張の確認: ${escapeHtml(confLabel)} ／
         出典: ${escapeHtml(e.record_title)} ／
         ID: <span class="hash">${escapeHtml((e.claim_id || "").slice(0, 8))}</span>
       </div>
@@ -111,6 +116,94 @@ function renderEvidence(evidence) {
   }
   html += "</div>";
   return html;
+}
+
+// ---------------------------------------------------------------------------
+// タスク④: 矛盾カード（未決着の矛盾をスレッドに表示し、人が解決する）
+// AIは自動で解決しない。人の決定（置き換える／両方残す／新しい方を却下する）
+// だけをAPIに送る。
+// ---------------------------------------------------------------------------
+async function fetchAllContradictions() {
+  try {
+    const res = await fetch(`/api/vaults/${vaultId}/contradictions`);
+    if (!res.ok) return [];
+    return await res.json();
+  } catch (e) {
+    return [];
+  }
+}
+
+function renderContradictionCard(link, container) {
+  // link: {id, claim_id_a, claim_id_b, claim_a_text, claim_b_text, status, reason}
+  const div = document.createElement("div");
+  div.className = "contradiction-card";
+  div.dataset.contradictionId = link.id;
+  const resolved = link.status === "決着済み";
+  div.innerHTML =
+    `<div class="claim-card-header">矛盾の発見（${resolved ? "決着済み" : "未決着"}）</div>` +
+    `<div class="contradiction-claims">` +
+    `<div class="contradiction-claim">A: ${escapeHtml(link.claim_a_text || "(取得できませんでした)")}</div>` +
+    `<div class="contradiction-claim">B: ${escapeHtml(link.claim_b_text || "(取得できませんでした)")}</div>` +
+    `</div>` +
+    (link.reason ? `<div class="contradiction-reason">AIの指摘: ${escapeHtml(link.reason)}</div>` : "") +
+    (resolved
+      ? `<div class="contradiction-result decision-made">決着済み: ${escapeHtml(link.decided_by || "")} が ${escapeHtml(link.decided_at || "")} に解決しました。</div>`
+      : "") +
+    `<div class="contradiction-actions">` +
+    `<button type="button" data-action="replace">置き換える</button>` +
+    `<button type="button" data-action="keep_both">両方残す</button>` +
+    `<button type="button" data-action="reject_new">新しい方を却下する</button>` +
+    `</div>` +
+    `<div class="contradiction-result" hidden></div>`;
+
+  const actions = div.querySelector(".contradiction-actions");
+  const resultBox = div.querySelector(".contradiction-result");
+
+  // 受け入れ条件i: スレッドを開き直しても決着済みの状態が再現され、
+  // 二重に決着できない（決着済みカードはボタンを出さない）。
+  if (resolved) {
+    actions.hidden = true;
+  }
+
+  actions.querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      actions.querySelectorAll("button").forEach((b) => (b.disabled = true));
+      const res = await fetch(
+        `/api/vaults/${vaultId}/contradictions/${link.id}/resolve`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: btn.dataset.action }),
+        }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        actions.hidden = true;
+        resultBox.hidden = false;
+        let msg = "決着済み（人が選びました）";
+        if (data.decision === "replace") {
+          msg += "：古い主張は置き換え済みになり、新しい主張が有効です。";
+          if (data.affected_answers && data.affected_answers.length > 0) {
+            msg += ` 過去の回答 ${data.affected_answers.length} 件が要再確認です（バックオフィス：台帳 → 要再確認）。`;
+          }
+        } else if (data.decision === "keep_both") {
+          msg += "：両方の主張を有効のまま残します。";
+        } else {
+          msg += "：新しい方を却下しました。";
+        }
+        resultBox.textContent = msg;
+        resultBox.className = "contradiction-result decision-made";
+      } else {
+        const data = await res.json().catch(() => null);
+        resultBox.hidden = false;
+        resultBox.className = "contradiction-result error";
+        resultBox.textContent = "解決に失敗しました: " + ((data && data.detail) || res.status);
+        actions.querySelectorAll("button").forEach((b) => (b.disabled = false));
+      }
+    });
+  });
+
+  container.appendChild(div);
 }
 
 function renderMessage(m) {
@@ -227,7 +320,24 @@ function renderCandidateCard(c) {
       }
     );
     if (res.ok) {
+      const data = await res.json().catch(() => null);
       setDecisionLabel("承認済み（台帳に入りました）");
+      // タスク④: A段階承認で矛盾が検出された場合、矛盾カードをスレッドに表示する
+      if (data && data.contradictions_created && data.contradictions_created.length > 0) {
+        const box = document.getElementById("messages");
+        for (const link of data.contradictions_created) {
+          renderContradictionCard(link, box);
+        }
+        box.scrollTop = box.scrollHeight;
+      }
+      // タスク④（受け入れ条件g）: 矛盾検出AIの失敗は承認を取り消さないが、
+      // 「矛盾確認ができなかった」ことを表示する。
+      if (data && data.contradiction_check_failed) {
+        resultBox.hidden = false;
+        resultBox.className = "claim-card-result warning";
+        resultBox.textContent =
+          "※ 矛盾確認ができませんでした（AI接続の失敗）。承認は完了しています。";
+      }
     } else {
       const data = await res.json().catch(() => null);
       resultBox.hidden = false;
@@ -409,6 +519,14 @@ async function openThread(threadId) {
   const messages = await res.json();
   const box = document.getElementById("messages");
   box.innerHTML = "";
+
+  // タスク④: 未決着の矛盾カードをスレッドに表示する（人が選ぶまで未決着のまま）。
+  // 受け入れ条件i: 決着済みのカードも状態を再現して表示する（二重決着は
+  // サーバー側で拒否され、決着済みカードにはボタンが無い）。
+  const links = await fetchAllContradictions();
+  for (const link of links) {
+    renderContradictionCard(link, box);
+  }
 
   for (const m of messages) {
     if (m.sender === "システム") {

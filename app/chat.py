@@ -160,8 +160,8 @@ def extract_keywords(question: str) -> list[str]:
 def search_evidence(vault_id: str, question: str) -> list[dict]:
     """その保管庫の承認済み台帳から、質問に関係する主張を最大5件選ぶ。
 
-    承認済み台帳（claims_ledger）だけを検索する。承認待ち候補・却下・C除外の
-    主張は台帳に入っていないため使われない（不変条件1）。
+    承認済み台帳（claims_ledger）で status='有効' のものだけを検索する。
+    置き換え済みの主張は根拠に使わない（不変条件5）。
     台帳の主張文と抜粋に対してキーワードの部分一致を行い、
     一致の多い順に並べ替える（同点は台帳の登録順）。
     """
@@ -171,6 +171,7 @@ def search_evidence(vault_id: str, question: str) -> list[dict]:
     if not keywords:
         return []
 
+    # list_ledgerは有効な主張だけを返す（include_superseded=False）
     entries = db.list_ledger(vault_id)
     scored = []
     for order, entry in enumerate(entries):
@@ -228,13 +229,22 @@ def _fallback_answer(evidence: list[dict]) -> str:
 
 
 def _evidence_prompt_block(evidence: list[dict]) -> str:
-    """AIに渡す主張のブロック。選んだ主張だけを渡す（原記録全文は渡さない）。"""
+    """AIに渡す主張のブロック。選んだ主張だけを渡す（原記録全文は渡さない）。
+
+    タスク④: is_contradiction フラグが付いた主張には、
+    「未決着の矛盾がある」旨を注記する。
+    """
     lines = []
     for e in evidence:
+        conf_label = "確認済み" if e["confirmation"] == "確定" else "未確認"
+        contradiction_note = ""
+        if e.get("is_contradiction"):
+            contradiction_note = "（※この主張には未決着の矛盾があります。決めつけず、相手側の主張も提示してください。）"
+
         lines.append(
             f"- ID: {e['claim_id']}\n"
             f"  主張: {e['claim_text']}\n"
-            f"  確認状態: {e['confirmation']}\n"
+            f"  主張の確認: {conf_label}{contradiction_note}\n"
             f"  出典の抜粋: {e['excerpt']}\n"
             f"  誰が: {e['speaker'] or '不明'}／いつ: {e['occurred_at'] or '不明'}"
         )
@@ -250,6 +260,8 @@ def answer_question(vault_id: str, question: str) -> dict:
 
     AI接続の失敗は LLMError を送出する（呼び出し側で画面に理由を表示する）。
     """
+    from . import db
+    
     evidence = search_evidence(vault_id, question)
 
     # 不変条件2: 根拠が0件ならAIを呼ばずに「記録からは決められない」と答える
@@ -260,17 +272,89 @@ def answer_question(vault_id: str, question: str) -> dict:
             "status": "no_evidence",
         }
 
+    # タスク④: 矛盾チェック。未決着のリンク、および keep_both で両方の主張が
+    # 有効のまま残されている決着済みリンクを対象にする
+    # 矛盾がある場合、相手側の主張も根拠に含める（不変条件3）
+    has_contradiction = False
+    contradiction_claim_ids = set()
+
+    conn = db.connect(vault_id)
+    rows = conn.execute(
+        """
+        SELECT c.claim_id_a, c.claim_id_b
+        FROM contradictions AS c
+        LEFT JOIN claims_ledger AS a ON a.id = c.claim_id_a
+        LEFT JOIN claims_ledger AS b ON b.id = c.claim_id_b
+        WHERE c.vault_id = ?
+          AND (
+              c.status = '未決着'
+              OR (c.status = '決着済み' AND a.status = '有効' AND b.status = '有効')
+          )
+        """,
+        (vault_id,),
+    ).fetchall()
+    conn.close()
+    contradiction_pairs = {(r["claim_id_a"], r["claim_id_b"]) for r in rows}
+
+    if contradiction_pairs:
+        ev_ids = {e["claim_id"] for e in evidence}
+        for a, b in contradiction_pairs:
+            if a in ev_ids or b in ev_ids:
+                has_contradiction = True
+                # 根拠に含まれていない側（相手側）をフラグ対象に加える
+                if a in ev_ids:
+                    contradiction_claim_ids.add(a)
+                    contradiction_claim_ids.add(b)
+                if b in ev_ids:
+                    contradiction_claim_ids.add(b)
+                    contradiction_claim_ids.add(a)
+
+        # 根拠候補のうち、置き換え済みでない有効な主張だけを相手側として追加する
+        existing_ids = {e["claim_id"] for e in evidence}
+        for claim_id in contradiction_claim_ids:
+            if claim_id not in existing_ids:
+                partner_entry = db.get_ledger_entry(vault_id, claim_id)
+                if partner_entry and partner_entry.get("status") == "有効":
+                    rec = db.get_record(vault_id, partner_entry["record_id"])
+                    evidence.append({
+                        "claim_id": partner_entry["id"],
+                        "claim_text": partner_entry["claim_text"],
+                        "excerpt": partner_entry["excerpt"],
+                        "confirmation": partner_entry["confirmation"],
+                        "record_title": rec["title"] if rec else "（不明）",
+                        "speaker": partner_entry.get("speaker") or "",
+                        "occurred_at": partner_entry.get("occurred_at") or "",
+                        "record_id": partner_entry["record_id"],
+                        # 矛盾であることを示すフラグ
+                        "is_contradiction": True,
+                    })
+
+    # 矛盾リンクを持つ根拠すべてに矛盾フラグを追加
+    if has_contradiction:
+        for e in evidence:
+            if e["claim_id"] in contradiction_claim_ids:
+                e["is_contradiction"] = True
+
     valid_ids = {e["claim_id"] for e in evidence}
+    
+    # システムプロンプトの調整: 矛盾がある場合の指示
+    system_prompt = SYSTEM_PROMPT
+    if has_contradiction:
+        system_prompt += "\n7. 矛盾がある主張がある場合は、両方の主張と出典を提示し、どちらとも決められないことを明示してください。片方だけを根拠に断定しないこと。"
+    
     user_prompt = (
         f"質問: {question}\n\n"
         "次の台帳の主張だけが根拠です。この主張以外的の情報を使って回答しないでください。\n\n"
         f"{_evidence_prompt_block(evidence)}\n"
     )
+    
+    if has_contradiction:
+        user_prompt += "\n注意: 矛盾があります。両方の主張を提示し、決められないことを述べてください。\n"
 
     for _attempt in range(MAX_REGENERATIONS + 1):
         # 再生成時は、「渡した範囲のIDを付けよ」旨を追加指示する
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
         if _attempt > 0:
